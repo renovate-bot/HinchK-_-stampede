@@ -736,9 +736,9 @@ swarm_down() { # TARGET_DIR ASSUME_YES KEEP_WS
 # that passed ("brief-ready" | "interactive-ready") for the caller's label.
 seat_wait_ready() { # NAME PANE TIMEOUT_MS [KIND]
   local name="$1" pane="${2:-}" timeout_ms="${3:-30000}" kind="${4:-}"
-  # Opencode TUIs redraw onto an alternate screen and scroll off the brief
+  # Opencode and Claude TUIs redraw onto an alternate screen and scroll off the brief
   # anchor (F-B), so pane wait-output times out. Use agent lifecycle wait.
-  if [[ -n "$pane" ]] && [[ "$kind" != "opencode" ]] && herdr_has_wait_output; then
+  if [[ -n "$pane" ]] && [[ "$kind" != "opencode" && "$kind" != "claude" ]] && herdr_has_wait_output; then
     SEAT_WAIT_MODE=brief-ready
     herdr pane wait-output "$pane" --regex "$BRIEF_ACK_REGEX" --timeout "$timeout_ms" >/dev/null 2>&1
     return
