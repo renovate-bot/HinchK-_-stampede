@@ -2,7 +2,7 @@
 id: SWEEP-1
 title: "Startup worktree reconciliation: swarm-scoped auto-sweep, fail-closed liveness, auto-commit salvage"
 type: wayfinder:task
-status: backlog
+status: resolved
 assignee: arch
 owns: scripts/worktree-sweep.sh, herdr-loop-swarm.sh, tests/test_worktree_sweep.sh, CLAUDE.md
 parent: maps/startup-resilience-and-worktree-hygiene.md
@@ -43,3 +43,21 @@ bash tests/test_worktree_sweep.sh
 grep -n 'worktree-sweep.sh' herdr-loop-swarm.sh   # --apply --force --swarm-only
 make check
 ```
+
+## Resolution
+
+- **Landed on main**: implementation commit `28eb992` on `sweep-1/swarm-scoped-reconciliation` (PR number
+  recorded below once opened).
+- **Verification** (from the `28eb992` record): `tests/test_worktree_sweep.sh` 57/57 (§10–13 new, red-first
+  against the previous script); `make test` all 35 suites green — the pre-seating wiring disturbs no suite that
+  runs `up`; the wiring grep at `herdr-loop-swarm.sh:271` carries `--apply --force --swarm-only`; lint clean
+  with `SC2337` excluded (new in local shellcheck 0.12.0; CI's v0.11.0 pin judged the PR).
+- **Fail-closed beyond the letter of the ticket**: a worktree in scope but absent from the ledger is removed
+  only when merged and clean, never force-salvaged — a sibling swarm's seats can be missing from a shared
+  `seats.json`; and a failed pane query keeps a seat even when its branch is merged (amendment 1's purpose,
+  not just its wording).
+- **The pid evidence is dormant, not missing**: the ledger records no `pid` today, so the sweep probes an
+  optional `.pid` that only tests write. SEAT-1 can start recording it (its self-healing pass learns holder
+  pids anyway).
+- **Manual sweeps unchanged**: without `--swarm-only` the ledger is still trusted and the legacy
+  `checkpoint/` salvage path is intact (suite §4d).
