@@ -11,6 +11,24 @@ pre-1.0: the public surface is not frozen.
 ## [Unreleased]
 
 ### Added
+- **`stampede up` reconciles the worktree pool before seating** (SWEEP-1, design §4.A). Before the seating loop,
+  the supervisor runs `scripts/worktree-sweep.sh --apply --force --swarm-only --slug <slug>` behind a step banner;
+  a nonzero sweep exit fails the boot closed. A crashed or interrupted swarm boots clean on the next start with no
+  operator surgery.
+- `--swarm-only` (with `--slug`, `$PROJECT_SLUG`, or the slugified repo name) on `scripts/worktree-sweep.sh`: the
+  sweep acts only on paths under `.herdr-swarm/worktrees/` on branches `swarm/<slug>/*`. Foreign worktrees,
+  personal branches and detached trees (the arbiter's integration worktree) survive even under
+  `--apply --force`.
+- Fail-closed liveness under `--swarm-only`: a `seats.json` entry is abandoned only on positive death evidence —
+  holder pid dead (`kill -0`), pane absent per `herdr pane list`, or branch merged into the base. A failed pane
+  query keeps the worktree with a warning naming the seat and the probe, so a booting swarm never prunes a live
+  sibling on a transient failure. A worktree in scope but absent from the ledger is only removed when merged and
+  clean — never on dirty or unmerged state.
+- Auto-commit salvage: an abandoned seat worktree is committed with `git add -A` and its branch renamed to
+  `salvage/<slug>/<seat>-<timestamp>`, so the salvage branch is the worktree's complete final state (tracked
+  modifications and untracked files both). The untracked `cp -R` into `.herdr-swarm/salvage/` stays, now with an
+  `AUDIT.txt` recording seat, branch and timestamp.
+
 - `lib/gate_timeout.py`: `timeout(1)` for a suite gate on a host with no coreutils (GATE-HERM-2, #164). A gate's
   bound now resolves in order `TIMEOUT_BIN` (strict), `timeout`, `gtimeout`, then this runner. Expiry sends TERM
   to the suite's whole process group and KILL five seconds later, so nothing the suite spawned outlives the gate.

@@ -37,6 +37,11 @@ bash -n herdr-loop-swarm.sh              # syntax-only check
 # One-call repo state (read-only) — prefer this over ad-hoc git log/gh probe sequences (DOG-17)
 scripts/repo-state.sh [dir]                        # branch, last 10 commits, merged-to-main branches, best-effort CI, dirty tree
 
+# Worktree sweep — `up` runs this pre-seating as `--apply --force --swarm-only --slug <slug>` (SWEEP-1):
+# scoped to .herdr-swarm/worktrees/ on swarm/<slug>/*, seats die only on positive evidence
+# (dead pid / absent pane / merged branch), abandoned seats auto-commit into salvage/<slug>/<seat>-<ts>
+scripts/worktree-sweep.sh [dir] [--apply] [--force] [--swarm-only] [--slug <slug>]   # dry-run audit by default
+
 # Unattended batch (HEADLESS-6) — backlog tickets in/out, no Herdr panes; reviewer loop off in batch mode
 bin/stampede headless [dir] [--max-tickets N] [--timeout M]   # dispatch→gate→enqueue per ticket; dead-letter + non-zero exit on failures
 

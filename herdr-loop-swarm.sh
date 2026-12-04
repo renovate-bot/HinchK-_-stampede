@@ -261,6 +261,19 @@ if ! providers_check_opencode_models "$CONFIG_FILE"; then
   exit 1
 fi
 
+# SWEEP-1 (design §4.A.3): reconcile the worktree pool before any seating. A
+# crashed or interrupted boot leaves abandoned seat worktrees that collide
+# inside worktree_provision; the sweep clears them itself — scoped to this
+# swarm's namespace, fail-closed liveness so a concurrently running sibling
+# swarm is never touched, and every abandoned seat's complete final state
+# auto-committed into the salvage namespace. A nonzero sweep exit fails the
+# boot closed: no silent skip.
+step "Reconciling worktree pool and sweeping abandoned worktrees..."
+if ! "$SCRIPT_DIR/scripts/worktree-sweep.sh" "$PWD" --apply --force --swarm-only --slug "$PROJECT_SLUG"; then
+  printf '  %s✖ FATAL: worktree reconciliation failed — resolve the sweep errors above, then re-run startup.%s\n' "$RED" "$RESET" >&2
+  exit 1
+fi
+
 # Review loop session override (REV-3): --no-review-loop writes a durable
 # runtime marker that outranks the config binding, so the supervisor daemon
 # (which reads config on its own) sees the same override. An up WITHOUT the
