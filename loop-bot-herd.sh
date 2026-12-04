@@ -305,11 +305,11 @@ gate_spawn() { # SEAT TICKET SHA GATE_DIR VERDICT_LINE ISOLATED
   local jlog="${STATE_DIR}/gate-logs/${jid}.log"
   local jrc="${jdir}/${jid}.rc"
   mkdir -p "$jdir" "${STATE_DIR}/gate-logs" "${STATE_DIR}/gate-tmp/${seat}"
-  # No timeout(1) means the bound cannot be applied; the job would exit 127
-  # and be reaped as RED, condemning a tree that was never measured (DOG-15).
-  # Spawn nothing: the verdict stays unharvested and is retried next pass.
-  if ! resolve_timeout; then
-    bad "gate NOT run for #${ticket} @ ${sha} — no runnable timeout(1); verdict deferred, not RED"
+  # With no way to bound the run the job would exit 127 and be reaped as RED,
+  # condemning a tree that was never measured (DOG-15). Spawn nothing: the
+  # verdict stays unharvested and is retried next pass.
+  if ! resolve_gate_timeout; then
+    bad "gate NOT run for #${ticket} @ ${sha} — no runnable timeout(1) and no Python for lib/gate_timeout.py; verdict deferred, not RED"
     return 0
   fi
   (
@@ -318,7 +318,7 @@ gate_spawn() { # SEAT TICKET SHA GATE_DIR VERDICT_LINE ISOLATED
       printf '127' > "${jrc}.tmp" && mv "${jrc}.tmp" "$jrc"
       exit 0
     fi
-    gate_exec . "${STATE_DIR}/gate-tmp/${seat}" "$SUITE_TIMEOUT_S" "$TEST_CMD" > "$jlog" 2>&1
+    gate_exec . "${STATE_DIR}/gate-tmp/${seat}" "$SUITE_TIMEOUT_S" "$TEST_CMD" "$PROFILE_ENV" > "$jlog" 2>&1
     local rc=$?
     printf '%s' "$rc" > "${jrc}.tmp" && mv "${jrc}.tmp" "$jrc"
   ) >/dev/null 2>&1 &
@@ -366,11 +366,11 @@ _base_is_red() { # SHA → 0 when the merge-base fails the suite too
   [[ "$base" != "$(git -C "$REPO_DIR" rev-parse "$1" 2>/dev/null)" ]] || return 1
   rcf="${STATE_DIR}/base-gates/${base}.rc"
   if [[ ! -f "$rcf" ]]; then
-    resolve_timeout || return 1
+    resolve_gate_timeout || return 1
     wt="${STATE_DIR}/base-gates/wt-${base:0:12}"
     mkdir -p "${STATE_DIR}/base-gates" "${STATE_DIR}/gate-tmp/base" "${STATE_DIR}/gate-logs"
     git -C "$REPO_DIR" worktree add -q --detach "$wt" "$base" >/dev/null 2>&1 || return 1
-    gate_exec "$wt" "${STATE_DIR}/gate-tmp/base" "$SUITE_TIMEOUT_S" "$TEST_CMD" \
+    gate_exec "$wt" "${STATE_DIR}/gate-tmp/base" "$SUITE_TIMEOUT_S" "$TEST_CMD" "$PROFILE_ENV" \
       >"${STATE_DIR}/gate-logs/base-${base:0:12}.log" 2>&1 || rc=$?
     git -C "$REPO_DIR" worktree remove "$wt" >/dev/null 2>&1 || warn "base gate worktree $wt left in place (not clean)"
     printf '%s' "$rc" > "$rcf"
@@ -1026,14 +1026,15 @@ harvest_verdicts() {
         fi
         # ── legacy inline path (gate_concurrency = 0): unchanged semantics ──
         log "verdict for #$ticket @ ${sha} — running suite gate in ${GATE_DIR}: ${TEST_CMD}"
-        # Same fail-closed bound as the async path (DOG-15): an unresolvable
-        # timeout(1) is an environment defect, never a RED verdict.
-        if ! resolve_timeout; then
-          bad "gate NOT run for #$ticket @ ${sha} — no runnable timeout(1); verdict deferred, not RED"
+        # Same fail-closed bound as the async path (DOG-15): no timeout(1) and
+        # no Python for lib/gate_timeout.py is an environment defect, never a
+        # RED verdict.
+        if ! resolve_gate_timeout; then
+          bad "gate NOT run for #$ticket @ ${sha} — no runnable timeout(1) and no Python for lib/gate_timeout.py; verdict deferred, not RED"
           continue
         fi
         local gate_rc=1
-        if gate_exec "$GATE_DIR" "${STATE_DIR}/gate-tmp/${seat}" "$SUITE_TIMEOUT_S" "$TEST_CMD" >"$gate_log" 2>&1; then
+        if gate_exec "$GATE_DIR" "${STATE_DIR}/gate-tmp/${seat}" "$SUITE_TIMEOUT_S" "$TEST_CMD" "$PROFILE_ENV" >"$gate_log" 2>&1; then
           gate_rc=0
         fi
         # Post-condition drift (TOCTOU): the worker must not have touched
@@ -1407,6 +1408,7 @@ arbiter_auto_drain() {
   # integration ref alike, so the drain cannot fork a second line (#166).
   REPO_DIR="$REPO_DIR" STATE_DIR="$STATE_DIR" PROJECT_SLUG="$PROJECT_SLUG" \
   BASE_BRANCH="${BASE_BRANCH:-}" TEST_CMD="$TEST_CMD" SUITE_TIMEOUT_S="$SUITE_TIMEOUT_S" \
+  PROFILE_ENV="$PROFILE_ENV" \
   bash "$SCRIPT_DIR/lib/arbiter.sh" drain \
     >> "${STATE_DIR}/gate-logs/arbiter-drain.log" 2>&1 &
   drain_pid=$!

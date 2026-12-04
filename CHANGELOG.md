@@ -10,6 +10,35 @@ pre-1.0: the public surface is not frozen.
 
 ## [Unreleased]
 
+### Added
+- `lib/gate_timeout.py`: `timeout(1)` for a suite gate on a host with no coreutils (GATE-HERM-2, #164). A gate's
+  bound now resolves in order `TIMEOUT_BIN` (strict), `timeout`, `gtimeout`, then this runner. Expiry sends TERM
+  to the suite's whole process group and KILL five seconds later, so nothing the suite spawned outlives the gate.
+  This covers the arbiter, both supervisor gate paths and the command line. The launcher's preflight still
+  requires `timeout(1)`, because headless workers are bounded with `timeout -k`.
+- `bash lib/common.sh gate DIR TMPDIR SECONDS CMD [PROFILE]`: the gate from the command line, with the function's
+  argument positions.
+- `TOOLCHAIN_VARS` in a project's `profile.env`: the space-separated names, or `NAME=value` literals, of the
+  toolchain variables its suite may see. `PATH`, `HOME`, `TMPDIR`, `CI`, `REPO_DIR`, `STATE_DIR`,
+  `PROJECT_SLUG*`, `SWARM_CONFIG_NAME*`, `STAMPEDE_CONFIG*` and `HERDR_*` are never passed.
+- `tests/helpers/timeout-fixture.sh`: a PATH with `timeout` and `gtimeout` really hidden, so the gate suites
+  exercise the Python runner.
+
+### Changed
+- **A suite gate runs under an allowlist.** `gate_exec` passes a suite exactly `PATH`, `HOME`, `CI=true` and the
+  `TMPDIR` its caller chose, plus the profile's approved toolchain variables (GATE-HERM-2, #164). `env -u` could
+  only name what to remove, and everything it missed (`LANG`, `PYTHON_BIN`, `GIT_*`, `TERM`) reached the suite.
+  **A suite that passed only on an unlisted ambient variable goes RED until the profile lists it.** One suite in
+  this repo did: `tests/test_queue_writes.sh` handed its gated command two FIFO paths through the environment,
+  and now writes them into the command.
+- The worker gate and the integration gate read the same profile: the supervisor hands `PROFILE_ENV` to the
+  arbiter, and a standalone `bash lib/arbiter.sh drain` defaults to `<REPO_DIR>/.herdr-swarm/profile.env`. Every
+  gate log ends with one line naming the profile and what it passed.
+- A gate that cannot be bounded still records no verdict (DOG-15). The reason now reads "no runnable timeout(1)
+  and no Python for lib/gate_timeout.py". A missing runner file counts as "cannot run" rather than exit 2, which
+  the arbiter reads as a failing suite, and a fault inside the runner exits 125.
+- `tests/test_async_gate.sh` and `tests/test_arbiter.sh` no longer stop on a host with no timeout binary.
+
 ## [0.6.1] — 2026-11-08 (public readiness, quad-pane floor, lib guide, and test hermeticity)
 
 ### Added

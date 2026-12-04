@@ -21,6 +21,8 @@
 #   PROJECT_SLUG  slug for refs         (default slugify basename REPO_DIR)
 #   BASE_BRANCH   base branch           (default current branch / main)
 #   TEST_CMD      suite command for integration gating
+#   PROFILE_ENV   project profile whose TOOLCHAIN_VARS reach the gate
+#                 (default <REPO_DIR>/.herdr-swarm/profile.env)
 #
 # Queue: ${STATE_DIR}/integration.jsonl
 #   {ts, ticket, seat, sha, status: queued|integrated|conflict|
@@ -458,11 +460,14 @@ _arb_integrate() { # TICKET SEAT SHA I0
     return 1
   fi
   if _arb_cmd_runnable; then
-    if ! resolve_timeout; then
-      _arb_gate_undetermined "$ticket" "$seat" "$sha" "$i0" 'no runnable timeout(1)'
+    if ! resolve_gate_timeout; then
+      _arb_gate_undetermined "$ticket" "$seat" "$sha" "$i0" 'no runnable timeout(1) and no Python for lib/gate_timeout.py'
       return 1
     fi
     local gate_dir="${ARB_STATE}/gate-logs" gate_tmp="${ARB_STATE}/gate-tmp/integration"
+    # The worker gate read this same profile (GATE-HERM-2): a toolchain
+    # variable that carried a tree through that gate must not fail it here.
+    local gate_profile="${PROFILE_ENV:-${ARB_REPO}/.herdr-swarm/profile.env}"
     gate_log="${gate_dir}/arbiter-${ticket}-${sha:0:7}.log"
     if ! mkdir -p "$gate_dir" "$gate_tmp"; then
       _arb_gate_undetermined "$ticket" "$seat" "$sha" "$i0" 'could not prepare gate directories'
@@ -475,7 +480,7 @@ _arb_integrate() { # TICKET SEAT SHA I0
     local gate_rc=0 reason=""
     # Keep a log-open failure distinct from the suite's exit status.
     if [[ -z "$gate_log" ]] || ! {
-      gate_exec "$ARB_WT" "$gate_tmp" "${SUITE_TIMEOUT_S:-300}" "$TEST_CMD" || gate_rc=$?
+      gate_exec "$ARB_WT" "$gate_tmp" "${SUITE_TIMEOUT_S:-300}" "$TEST_CMD" "$gate_profile" || gate_rc=$?
     } >"$gate_log" 2>&1; then
       _arb_gate_undetermined "$ticket" "$seat" "$sha" "$i0" 'could not open the gate log'
       return 1

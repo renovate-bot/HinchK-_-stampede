@@ -1,9 +1,10 @@
 # The `lib/` guide — what every module is for
 
-One canonical answer to "how is `lib/<module>` supposed to be used?": what each of the 31
+One canonical answer to "how is `lib/<module>` supposed to be used?": what each of the 33
 files under `lib/` is for, who consumes it, its contract (sourced vs executed, subcommands
 when it is an entry point), and its public surface. Written for any seat, contributor, or
-curious human; documents the tree **as it is** at commit `e6fc188` (2026-11-08, LIBDOC-1).
+curious human; documents the tree **as it is** at commit `e6fc188` (2026-11-08, LIBDOC-1),
+plus `lib/tickets.py` (ELIG-1) and `lib/gate_timeout.py` (GATE-HERM-2), which landed after.
 
 Truth bar: every function named below greps in its cited module, every consumer list was
 re-derived from `grep` over the tree, and the coverage table matches `ls lib/*.sh lib/*.py
@@ -24,7 +25,10 @@ shell.
 **Profile is fail-closed.** Before any workspace mutation, `lib/profile.sh` detects the
 target repo's `REPO`, `ECOSYSTEM`, `TEST_CMD` and `DOCS_DIR` and caches them in
 `<target>/.herdr-swarm/profile.env`. No test runner (`test_cmd_is_runnable` rejects `""`,
-`none`, `true`) means no launch — a synthetic gate would green-light everything.
+`none`, `true`) means no launch — a synthetic gate would green-light everything. A suite
+sees `PATH`, `HOME`, `CI=true`, its `TMPDIR` and nothing else of the pane's environment; a
+project that needs more (a `GOPATH`, a `VIRTUAL_ENV`) lists the names in `TOOLCHAIN_VARS`
+in that file.
 
 **Seating order is a rule, not a preference.** `herdr agent start` has no `--cwd`, so an
 isolated seat must be provisioned before its pane exists: `lib/worktree.sh`
@@ -49,7 +53,7 @@ with or without `--pr`, or the time-boxed grant that `lib/cli/stampede-autopilot
 `lib/attention.py` decides what the looper looks at next and throttles alerts;
 `lib/telemetry.py` records the whole story as local JSONL (zero network).
 
-## Coverage table (31 files)
+## Coverage table (33 files)
 
 | `arbiter.sh` | core | CAS merge queue: gate, integrate, promote |
 | `attention.py` | exec | looper attention policy: blockers, throttle, next ticket |
@@ -67,6 +71,7 @@ with or without `--pr`, or the time-boxed grant that `lib/cli/stampede-autopilot
 | `cli/stampede-worktree.sh` | cli | `stampede worktree` — audit/sweep worktrees |
 | `common.sh` | core | shared helpers: slugify, gate_exec, timeouts, evidence |
 | `config.sh` | core | TOML → safely-quoted environment exports |
+| `gate_timeout.py` | exec | timeout(1) for the suite gate where coreutils is absent |
 | `gh_sync.sh` | exec | tickets ↔ GitHub issues reconciliation |
 | `headless.sh` | exec | batch subprocess harness, reaping, dead-letters |
 | `layout_engine.sh` | core | herdr tabs and 2×2 pane layout |
@@ -81,6 +86,7 @@ with or without `--pr`, or the time-boxed grant that `lib/cli/stampede-autopilot
 | `setup.py` | exec | interactive guided config authoring |
 | `standby.sh` | core | standby orchestrator for quota failover |
 | `telemetry.py` | exec | local JSONL event log + ANSI live stream |
+| `tickets.py` | exec | one Ticket Eligibility module: record, eligible, claims |
 | `worktree.sh` | core | worktree provision/lock/prune/reconcile |
 
 ## Core orchestration & integration
@@ -97,7 +103,9 @@ Touch it when integration ordering, the queue's JSONL records, or the promote ga
   Tests: `test_arbiter.sh`, `test_async_gate.sh`, `test_autopilot.sh`.
 - **Contract:** sourced for its functions; directly executable —
   `lib/arbiter.sh record|enqueue|enqueue-and-drain|drain|promote [--pr] [--confirm]|grant-session|revoke-session|init-ref|pr-body [dir]`.
-  15 underscore-prefixed helpers (not surface).
+  15 underscore-prefixed helpers (not surface). The integration gate reads `PROFILE_ENV`
+  (default `<REPO_DIR>/.herdr-swarm/profile.env`), so it sees the same toolchain variables
+  as the worker gate (GATE-HERM-2).
 - **Public functions:**
   - `arbiter_lock` / `arbiter_unlock` — guarded lock over state mutations (stale-holder reaping included).
   - `arbiter_enqueue` — append a `(ticket, seat, sha)` queued record; refuses a sha another ticket holds (ARB-DUP-1).
@@ -310,21 +318,66 @@ provider runtimes, target-repo sanity. Touch it when dependencies or remedies ch
 
 ### `lib/common.sh`
 
-Shared utilities everything sources: slugify, session ids, the hermetic gate executor,
-timeout resolution, evidence hashing. Touch it rarely and carefully — everything depends on it.
+Shared utilities everything sources: slugify, session ids, the hermetic gate executor and
+its bound, timeout resolution, evidence hashing. Touch it rarely and carefully — everything
+depends on it.
 
-- **Consumers:** sourced by 12 shell entry points (`herdr-loop-swarm.sh`,
-  `loop-bot-herd.sh`, and the lib modules). Tests: `test_cli.sh`, `test_gate_hermetic.sh`,
-  `test_headless.sh`.
-- **Contract:** sourced only. One underscore helper.
+- **Consumers:** sourced by 15 shell entry points (`herdr-loop-swarm.sh`,
+  `loop-bot-herd.sh`, and the lib modules). Tests: `test_gate_hermetic.sh` for the gate
+  itself; `test_async_gate.sh`, `test_arbiter.sh`, `test_headless.sh`, `test_cli.sh`
+  through its consumers.
+- **Contract:** sourced for its functions; directly executable —
+  `bash lib/common.sh gate DIR TMPDIR SECONDS CMD [PROFILE]`, the gate from the command
+  line with the function's argument positions. Three underscore helpers.
 - **Public functions:**
   - `slugify` — safe identifier from any string.
   - `telemetry_session_id` — stable per-project session id.
   - `herdr_has_wait_output` — capability probe for herdr read flags.
-  - `gate_exec` — run the suite under timeout with the runner's swarm context scrubbed (hermetic, #164).
+  - `gate_exec DIR TMPDIR SECONDS CMD [PROFILE]` — run `sh -c CMD` in DIR under an explicit
+    allowlist: `PATH`, `HOME`, `CI=true`, the `TMPDIR` passed, and the toolchain variables
+    the profile approves (ARB-HERM-1, GATE-HERM-2, #164). Exit 124 expired, 125 no runner
+    or runner failed, 126/127 cannot execute or not found, 128+N died by signal, and 127
+    when DIR is missing. The gate log's first line is always the suite's; the line naming
+    the profile comes last.
+  - `resolve_gate_timeout` — the gate's bound, in order: `TIMEOUT_BIN` (strict), `timeout`,
+    `gtimeout`, then `lib/gate_timeout.py`. Or the remedy and rc 1, which callers must
+    treat as "this gate cannot run" and never as a verdict.
   - `gate_tree_matches` — HEAD == sha and tree pristine (untracked counts as drift).
-  - `resolve_timeout` — find a runnable timeout(1) or say the remedy (DOG-15).
+  - `resolve_timeout` — find a runnable timeout(1) or say the remedy (DOG-15). Binary-only
+    on purpose: `lib/headless.sh`, `lib/providers.sh` and `lib/preflight.sh` run
+    `$TIMEOUT_BIN` themselves.
   - `evidence_host` / `evidence_sha256` — receipt material for verdict records.
+
+### `lib/gate_timeout.py`
+
+`timeout(1)` for the suite gate on a host with no coreutils (GATE-HERM-2, #164). Touch it
+only where the gate's exit codes or signal behaviour must change, and keep it matching GNU
+timeout wherever the callers observe it.
+
+- **Consumers:** `lib/common.sh` — `resolve_gate_timeout` picks it and `gate_exec` runs it.
+  Compiled by `make lint`. Tests: `test_gate_hermetic.sh` for its contract, with both
+  timeout binaries hidden; `test_async_gate.sh` and `test_arbiter.sh` through the gates.
+- **Contract:** executed as `python3 lib/gate_timeout.py SECONDS COMMAND [ARG...]`, where
+  COMMAND is `env -i … sh -c "$TEST_CMD"`. The command starts in a session of its own, so
+  it is in a process group of its own and a signal aimed at the gate does not reach it.
+  - Expiry: TERM to that group, then KILL 5 s later. Exit 124.
+  - Otherwise: the command's own exit status, or 128+N when it died by signal N.
+  - TERM, INT or HUP received by the runner go to the group first; then the runner dies by
+    the same signal, so a shell waiting on it sees 128+N.
+  - Anything wrong with the runner itself is 125, never 0 and never the suite's status.
+
+### `lib/tickets.py`
+
+The one Ticket Eligibility module (ELIG-1, ADR 0020): the ticket-frontmatter parser and the
+dispatchable rule that partition and headless share. Touch it only when the status
+vocabulary or the eligibility rules change, and together with `CONTEXT.md` §16.
+
+- **Consumers:** `lib/partition.sh`, `lib/cli/stampede-headless.sh`. Tests:
+  `test_tickets.sh`, `test_partition.sh`.
+- **Contract:** executed. `record ID_OR_FILE --repo DIR` prints the parsed frontmatter as
+  one JSON object (rc 0 found, 1 not). `eligible ID_OR_FILE --mode MODE --seat NAME --repo
+  DIR` prints `eligible` or `ineligible: REASON` (rc 0, 1, and 2 for no such ticket).
+  `claims --repo DIR` lists every ticket holding its `owns:` paths.
 
 ## Execution, headless & telemetry
 
