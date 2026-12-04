@@ -2,14 +2,15 @@
 
 **Date:** 2026-11-13
 
-**Status:** PROPOSED (Ready for Operator Sign-off)
+**Status:** APPROVED (amended; operator sign-off 2026-12-04 — §6 binds)
 
 **Authors:** Coordinator & Operator (HinchK)
 
 **Target:** `stampede` v0.6.2+ & `agent-army`
 
-This draft records prior reports of operator choices. Confirm their provenance
-and approve the complete design before implementation.
+This draft recorded prior reports of operator choices. Provenance was
+confirmed and the design approved with amendments on 2026-12-04; §6 records
+the binding decisions and where they override §1–§5.
 
 ---
 
@@ -123,3 +124,59 @@ The intent of this project is to make Stampede startup completely self-healing, 
 - **Liveness**: Validate `seats.json` against `herdr agent list` / `herdr pane list` rather than trusting on-disk state.
 - **Pane Recycling**: Close and re-split non-anchor seat panes so each seat starts with a pristine shell environment and guaranteed `$PWD`.
 - **Transient Cleanup**: Clear stale lock files and pause markers while preserving historical audit logs.
+
+---
+
+## 6. Operator Sign-off & Amendments (2026-12-04)
+
+Approved by HinchK after review against the tree at `10ef90f` — three weeks
+of landings separate this draft from its approval (ELIG-1 PR #188,
+GATE-HERM-2 PR #189). §1–§5 stand as proposed except where amended here;
+**where this section and §1–§5 differ, this section binds.**
+
+### Amendments
+
+1. **Liveness is fail-closed wherever `--apply` runs automatically** (binds §4.A.2).
+   A `seats.json` entry is abandoned only on positive death evidence: holder
+   PID dead, pane gone, or branch merged. A failed or inconclusive `herdr`
+   query keeps the worktree and warns. §4.A.2's looser summary ("stale
+   entries … treated as abandoned") is superseded by §4.C.1's rule, which now
+   governs the sweep as well as seating. Reason: concurrent swarms share this
+   repo (w1Q/w1S); a booting swarm must never prune its live sibling on a
+   transient query failure.
+2. **Uncommitted tracked changes are preserved by auto-commit** (extends §4.B).
+   Before force-removing an abandoned worktree: `git add -A && git commit` on
+   the stale branch, then rename to `salvage/${PROJECT_SLUG}/<seat>-<ts>`.
+   The salvage branch is the complete final state of the worktree; the
+   existing untracked `cp -R` into `.herdr-swarm/salvage/` stays. This closes
+   the gap between B's commit preservation and the sweep's untracked-only
+   salvage, which left tracked modifications unnamed before
+   `git worktree remove --force`.
+3. **Hung detection is deadline-based** (binds §4.C.1). "The process has
+   ceased activity" is not a probe. Hung = the seat's launch deadline expired
+   while registration stayed `launch_pending`.
+4. **All four `abort_skipped_seat` sites become retryable** (extends §4.C).
+   Uniform protocol: recycle the pane, retry `providers_healthy_chain` ×2,
+   then fatal with diagnostics. A worktree-provisioning failure re-runs
+   reconciliation once before its retry.
+5. **`gate-tmp` clearing is empty-only** (binds §4.D.1 to GATE-HERM-2, which
+   postdates this draft). The gate now creates per-seat scratch directories
+   under `.herdr-swarm/gate-tmp/`; startup removes a subdirectory only when
+   it is empty, never a live seat's.
+6. **§4.D.3 (advancement-repo hygiene) is cross-repo follow-up**, recorded
+   here, not a stampede ticket.
+7. **Documentation (§4.E)** rides with each code ticket per repo convention,
+   plus one narrative ticket for the user-guide section once the behavior
+   exists.
+
+### Implementation cut
+
+| Ticket | Areas | Core ownership |
+|---|---|---|
+| SWEEP-1 | A + B | `scripts/worktree-sweep.sh`, `herdr-loop-swarm.sh`, `tests/test_worktree_sweep.sh` |
+| SEAT-1 | C | `herdr-loop-swarm.sh`, `lib/lifecycle.sh` |
+| HYG-1 | D1–D2 | `lib/preflight.sh` |
+| DOC-1 | E | `docs/user-guide.md` |
+
+SEAT-1 follows SWEEP-1 (its provisioning retry calls the reconciliation);
+HYG-1 is independent; DOC-1 lands last.
