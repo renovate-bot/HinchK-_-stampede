@@ -2,7 +2,7 @@
 id: ELIG-1
 title: "Ticket eligibility module: lib/tickets.py + fixture suite; partition and headless onto it"
 type: wayfinder:task
-status: backlog
+status: resolved
 assignee: arch-1-stampede
 owns: lib/tickets.py, lib/partition.sh, lib/cli/stampede-headless.sh, tests/test_tickets.sh, tests/test_partition.sh, tests/test_headless.sh
 parent: maps/ticket-eligibility.md
@@ -95,3 +95,15 @@ Under the current PART-1 rule, `bash lib/partition.sh check` returns BLOCKED for
 # no private ticket reads left in the migrated callers:
 grep -nE "sed -nE 's/\^(status|id|blocked_by):" lib/partition.sh lib/cli/stampede-headless.sh   # expect no output
 ```
+
+## Resolution
+
+- **Landed on main**: PR [#188](https://github.com/HinchK/stampede/pull/188) (merge `053d2f8`, implementation commit `f7284d0`, 2026-12-04). `lib/tickets.py` owns the status vocabulary, blocker resolution and assignee rules behind `record` / `eligible` / `claims`; `lib/partition.sh` and `lib/cli/stampede-headless.sh` ask it instead of parsing ticket files.
+- **Dispatch-note check**, re-run 2026-12-04 with the repo passed explicitly (an argument-less check is vacuous):
+
+  ```text
+  bash lib/partition.sh check maps/tickets/elig-1-ticket-eligibility-module.md "$PWD"
+  rc=0
+  ```
+
+  Clear, as the dispatch note predicted: the resolved tickets that never passed through the arbiter no longer claim these paths.

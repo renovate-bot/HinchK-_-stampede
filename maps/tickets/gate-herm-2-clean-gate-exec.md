@@ -2,7 +2,7 @@
 id: GATE-HERM-2
 title: "Port clean_gate_exec hermetic test-suite execution engine (Issue #164 / ARB-HERM-1)"
 type: wayfinder:defect
-status: ready
+status: resolved
 assignee: arch-1-stampede
 owns: lib/common.sh, lib/gate_timeout.py, loop-bot-herd.sh, lib/arbiter.sh, tests/test_gate_hermetic.sh, tests/test_arbiter.sh, tests/test_async_gate.sh, docs/lib-guide.md, CHANGELOG.md, Makefile
 parent: maps/ticket-eligibility.md
@@ -196,12 +196,23 @@ Only the reason text changes, to name Python.
 bash tests/test_gate_hermetic.sh
 bash tests/test_async_gate.sh
 bash tests/test_arbiter.sh
-# This repo's own suite through the new gate. The 35 suites already pass under the bare allowlist
+# This repo's own suite through the new gate. The 35 suites passed under the bare allowlist
 # (2026-12-04 at 5a80fe0: env -i PATH="$PATH" HOME="$HOME" CI=true TMPDIR=<scratch> sh -c 'make test'
-# printed "All suites green (35)"), so a failure here belongs to the port, not to a suite.
+# printed "All suites green (35)") — but that pre-check scrubbed one level up, before the port
+# existed, so it does not acquit the suites: the port's own full run went RED on
+# tests/test_queue_writes.sh, whose FIFO hand-off paths reached the gated command through the
+# environment until 680ed94 rewrote the suite to write them into the command. A failure here can
+# belong to a suite; judge each RED on its own evidence.
 bash lib/common.sh gate "$PWD" "$(mktemp -d)" 1800 'make test'
 make check
 ```
 
 Judge `make lint` at the CI pin, shellcheck v0.11.0. A newer local build (0.12.0 on this machine) stops it with
 11 `SC2337` findings on unchanged code, counted at 5a80fe0 before `make lint` reaches the test files.
+
+## Resolution
+
+- **Landed on main**: PR [#189](https://github.com/HinchK/stampede/pull/189) (merge `e5d9e2a`, implementation commit `680ed94`, 2026-12-04), built in-session on branch `gate-herm-2/clean-gate-exec`, branch and worktree deleted after merge.
+- **Verification** (from the `680ed94` record): `test_gate_hermetic` 41/41, `test_arbiter` 165/165, `test_async_gate` 142/142, and the full run `bash lib/common.sh gate "$PWD" <tmp> 1800 'make test'` printed "All suites green (35)" twice — under GNU `timeout` (295 s), and with `timeout`/`gtimeout` hidden so `lib/gate_timeout.py` carried the bound (313 s). Lint clean with `SC2337` excluded (new in local shellcheck 0.12.0; CI pins v0.11.0).
+- **One RED belonged to a suite, not the port**: `tests/test_queue_writes.sh` passed its FIFO hand-off paths to the gated command through the environment; `680ed94` rewrote the suite to write them into the command (the suite's own comment records the contract). The Verification Step's pre-check note above is corrected on this point.
+- **Follow-ups left open**, to be ticketed separately: the GNU path runs `timeout N` without `-k`, so a TERM-trapping suite is only force-killed under the Python runner; `TOOLCHAIN_VARS` interaction with `TIMEOUT_BIN` / `GATE_TIMEOUT_*` / `PYTHON_BIN`; a cosmetic `Terminated` line in the arbiter's gate log; preflight still requires `timeout(1)`, so stock macOS cannot start the launcher.
