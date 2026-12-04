@@ -15,6 +15,10 @@ split_pane() {
 }
 
 # tab_by_label WS_ID LABEL -> prints "TAB_ID PANE_ID"
+# SEAT-1: a tab that exists but holds no live panes — the state a crashed
+# boot's teardown leaves when the layout cleanup closed its anchor — cannot
+# host splits. Create a replacement tab and return its anchor pane; the
+# empty tab stays behind, harmless.
 tab_by_label() {
   local ws_id="$1"
   local label="$2"
@@ -24,18 +28,23 @@ tab_by_label() {
     | jq -r --arg l "$label" '.result.tabs[]? | select((.label // .title // "") == $l) | .tab_id' \
     | head -n1)
 
-  if [[ -z "$tab" ]]; then
-    local before now
-    before=$(herdr pane list --workspace "$ws_id" 2>/dev/null | jq -r '.result.panes[]?.pane_id' | sort)
-    tab=$(herdr tab create --workspace "$ws_id" --label "$label" 2>/dev/null \
-      | jq -r '.result.tab.tab_id // empty')
-    if [[ -z "$tab" ]]; then return 1; fi
-    now=$(herdr pane list --workspace "$ws_id" 2>/dev/null | jq -r '.result.panes[]?.pane_id' | sort)
-    pane=$(comm -13 <(printf '%s\n' "$before") <(printf '%s\n' "$now") | head -n1)
-  else
+  if [[ -n "$tab" ]]; then
     pane=$(herdr pane list --workspace "$ws_id" 2>/dev/null \
       | jq -r --arg t "$tab" '.result.panes[]? | select(.tab_id == $t) | .pane_id' | head -n1)
+    if [[ -n "$pane" ]]; then
+      printf '%s %s\n' "$tab" "$pane"
+      return 0
+    fi
+    tab=""
   fi
+
+  local before now
+  before=$(herdr pane list --workspace "$ws_id" 2>/dev/null | jq -r '.result.panes[]?.pane_id' | sort)
+  tab=$(herdr tab create --workspace "$ws_id" --label "$label" 2>/dev/null \
+    | jq -r '.result.tab.tab_id // empty')
+  if [[ -z "$tab" ]]; then return 1; fi
+  now=$(herdr pane list --workspace "$ws_id" 2>/dev/null | jq -r '.result.panes[]?.pane_id' | sort)
+  pane=$(comm -13 <(printf '%s\n' "$before") <(printf '%s\n' "$now") | head -n1)
 
   [[ -n "$pane" ]] || return 1
   printf '%s %s\n' "$tab" "$pane"
