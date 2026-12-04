@@ -2,7 +2,7 @@
 id: SEAT-1
 title: "Self-healing seating: respawn dead or hung seats instead of aborting the boot"
 type: wayfinder:task
-status: in_progress
+status: resolved
 assignee: arch
 blocked_by: SWEEP-1
 owns: herdr-loop-swarm.sh, lib/lifecycle.sh, lib/layout_engine.sh, tests/test_seat_fallback.sh, tests/test_seat_missing.sh
@@ -82,3 +82,9 @@ make check
 - **B2's contract changed** (test_seat_missing.sh): "a seat left blocked on its
   launch prompt stops the next start too" → retries, teardown, and a clean
   re-seat on the next start — the design's stated intent.
+
+## Resolution
+
+- **Landed on main**: PR [#193](https://github.com/HinchK/stampede/pull/193) (merge `32db5bf`, implementation commit `3e0f262`, 2026-12-04), built in-session on branch `seat-1/self-healing-seating`; branch, worktree and remote branch deleted after merge.
+- **Verification receipts**: both seat suites green (`test_seat_missing` with the rewritten B2 and new S1–S4; `test_seat_fallback` with cross-talk and exhaustion+teardown); `make test` 35/35; `scripts/ci-local.sh --gnu-sim --strict` rc=0 (lint at the CI pin); CI on the merge commit green on both runners (run 47350632447).
+- **B2's contract change** is the visible behaviour change of record: a seat blocked on its launch prompt is now retried, torn down, and re-seated by the next start instead of stopping it.

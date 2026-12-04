@@ -6,9 +6,10 @@ Goal: `stampede up` is self-healing. Pre-flight worktree reconciliation with fai
 
 | Ticket | Scope | Status |
 |---|---|---|
-| [SWEEP-1](tickets/sweep-1-startup-worktree-reconciliation.md) | §4.A+§4.B, amendments 1–2: swarm-scoped auto-sweep, fail-closed liveness, auto-commit salvage | backlog |
-| [SEAT-1](tickets/seat-1-self-healing-seating.md) | §4.C, amendments 3–4: self-healing seating, all four abort sites retryable | backlog |
+| [SWEEP-1](tickets/sweep-1-startup-worktree-reconciliation.md) | §4.A+§4.B, amendments 1–2: swarm-scoped auto-sweep, fail-closed liveness, auto-commit salvage | resolved (PR #191, 433da58) |
+| [SEAT-1](tickets/seat-1-self-healing-seating.md) | §4.C, amendments 3–4: self-healing seating, all four abort sites retryable | resolved (PR #193, 32db5bf) |
+| [SWEEP-2](tickets/sweep-2-dirty-path-dead-seat-gate.md) | SWEEP-1 post-merge review defect: dirty path needs the dead-seat gate under `--swarm-only` | in_progress |
 | [HYG-1](tickets/hyg-1-startup-hygiene.md) | §4.D.1–2 minus flags (amendments 5, 8): startup lock/gate-tmp hygiene | backlog |
 | [DOC-1](tickets/doc-1-startup-self-healing-user-docs.md) | §4.E: user-guide self-healing section | backlog |
 
-Order: SWEEP-1 first; SEAT-1 is blocked by it (its provisioning retry calls the reconciliation). HYG-1 is independent. DOC-1 is blocked by all three and lands last, documenting shipped behavior. The advancement-repo hygiene item is cross-repo follow-up recorded in spec §6.6 — no stampede ticket.
+Order: SWEEP-1 first; SEAT-1 is blocked by it (its provisioning retry calls the reconciliation). HYG-1 is independent. DOC-1 is blocked by all three and lands last, documenting shipped behavior. SWEEP-2 is a defect follow-up on SWEEP-1's dirty path. The advancement-repo hygiene item is cross-repo follow-up recorded in spec §6.6 — no stampede ticket.

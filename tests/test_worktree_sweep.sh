@@ -323,5 +323,38 @@ check "13a" "supervisor invokes the sweep pre-seating with --apply --force --swa
 check "13b" "CLAUDE.md documents worktree-sweep.sh" \
   'grep -q "worktree-sweep.sh" "$SCRIPT_DIR/CLAUDE.md"'
 
+# ── 14. SWEEP-2: the dirty path needs death evidence under --swarm-only
+REPO14="$TEST_DIR/repo14"; mkdir -p "$REPO14"
+git -C "$REPO14" init -q -b main
+git -C "$REPO14" config user.email t@example.com; git -C "$REPO14" config user.name T
+printf 'base14\n' > "$REPO14/f.txt"; git -C "$REPO14" add f.txt; git -C "$REPO14" commit -qm init14
+# 14a: an unledgered dirty in-scope worktree survives --apply --force --swarm-only
+git -C "$REPO14" worktree add -q -b "swarm/${SLUG11}/arch_unl" "$REPO14/.herdr-swarm/worktrees/arch_unl"
+printf 'uncommitted\n' >> "$REPO14/.herdr-swarm/worktrees/arch_unl/f.txt"
+RC=0; OUT=$(PATH="$STUBBIN:$PATH" \
+  "$SWEEP" "$REPO14" --apply --force --swarm-only --slug "$SLUG11" 2>&1) || RC=$?
+check "14a" "unledgered dirty worktree survives --apply --force --swarm-only" \
+  '[[ -d "$REPO14/.herdr-swarm/worktrees/arch_unl" ]]'
+check "14b" "the sweep warns that liveness was not established" \
+  'grep -q "liveness not established" <<<"$OUT"'
+check "14c" "preserving is not a failure" '[[ "$RC" -eq 0 ]]'
+# 14d: a dead seat's dirty worktree is still force-salvaged, content recoverable
+git -C "$REPO14" worktree add -q -b "swarm/${SLUG11}/arch_dd" "$REPO14/.herdr-swarm/worktrees/arch_dd"
+printf 'dirty-work\n' >> "$REPO14/.herdr-swarm/worktrees/arch_dd/f.txt"
+jq -cn --arg d "$REPO14/.herdr-swarm/worktrees/arch_dd" \
+  '{seats:[{name:"arch_dd",worktree_dir:$d,pane:"p-z9"}]}' > "$REPO14/.herdr-swarm/seats.json"
+PATH="$STUBBIN:$PATH" "$SWEEP" "$REPO14" --apply --force --swarm-only --slug "$SLUG11" >/dev/null 2>&1 || true
+DD_BR=$(git -C "$REPO14" for-each-ref --format='%(refname:short)' "refs/heads/salvage/${SLUG11}/arch_dd*")
+check "14d" "dead seat's dirty worktree is removed" '[[ ! -d "$REPO14/.herdr-swarm/worktrees/arch_dd" ]]'
+check "14e" "its uncommitted change survives on the salvage branch" \
+  '[[ -n "$DD_BR" ]] && git -C "$REPO14" show "$DD_BR:f.txt" | grep -q dirty-work'
+# 14f: manual force (no --swarm-only) keeps the operator's --force contract
+git -C "$REPO14" worktree add -q -b "swarm/${SLUG11}/arch_man" "$REPO14/.herdr-swarm/worktrees/arch_man"
+printf 'manual\n' >> "$REPO14/.herdr-swarm/worktrees/arch_man/f.txt"
+rm -f "$REPO14/.herdr-swarm/seats.json"
+PATH="$STUBBIN:$PATH" "$SWEEP" "$REPO14" --apply --force --slug "$SLUG11" >/dev/null 2>&1 || true
+check "14f" "manual --force still salvages a ledgerless dirty worktree" \
+  '[[ ! -d "$REPO14/.herdr-swarm/worktrees/arch_man" ]]'
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]] || exit 1
