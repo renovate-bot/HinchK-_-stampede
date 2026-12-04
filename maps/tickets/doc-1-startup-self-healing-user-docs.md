@@ -39,6 +39,8 @@ One new section in `docs/user-guide.md`, placed after *Launch*: **Startup self-h
 
 **Design §4.E.2** (`CLAUDE.md` documents `scripts/worktree-sweep.sh`) shipped with SWEEP-1 — `CLAUDE.md:41-43`, pinned by `tests/test_worktree_sweep.sh` cell 13b. Unchanged here.
 
+**The other two docs.** The `CHANGELOG.md` `[Unreleased]` entry for startup hygiene names this section; it rides under HYG-1, because HYG-1 is the change and this ticket documents it. `docs/lib-guide.md` is a contributor document, not an operator one, and is HYG-1's as well.
+
 **Every claim was checked against the code and against a real run**, not against the design or the ticket text. A salvage was produced with the real sweep and the real teardown in scratch repositories, and each runbook command was run against what they left. That corrected five statements the first draft had wrong or loose:
 
 1. "A worktree holding git-ignored files is never removed" is false. When the seat is dead and the worktree is merged and clean, the sweep removes it and the ignored files go unsaved. It is kept only when there is work to save as well.

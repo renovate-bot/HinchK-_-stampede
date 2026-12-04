@@ -42,6 +42,21 @@ pre-1.0: the public surface is not frozen.
 - `tests/helpers/timeout-fixture.sh`: a PATH with `timeout` and `gtimeout` really hidden, so the gate suites
   exercise the Python runner.
 
+- **Startup hygiene: every boot starts from a clean transient state** (HYG-1, design §4.D.1–D.2). Right after the
+  preflight checks pass, `stampede up` breaks `provision.lock` and `arbiter.lock` whose holder pid is dead, and
+  removes the empty directories under `.herdr-swarm/gate-tmp/`, then `gate-tmp/` itself. Each lock goes through
+  the flock-guarded reaper (`lock_reap_stale`, now in `lib/common.sh`), which reads the holder again under the
+  reap guard — so a lock that changed hands is left alone. A live holder is left with a note; a lock whose pid
+  cannot be read is left with a warning that names the path to remove by hand.
+- Gate scratch is cleared only while the swarm is provably quiet — no live supervisor, no unfinished gate job,
+  no held `arbiter.lock` — because a gate creates its directory before its suite writes anything, and a signal
+  that cannot be read counts as live. `rmdir` is the whole removal: a directory that still holds files is never
+  touched, and `gate-logs/`, `session-verdicts.jsonl`, `integration.jsonl`, `traces/` and `salvage/` never are.
+  Hygiene reports and never fails a boot. `stampede doctor` does not run it: a diagnosis must not mutate the
+  repository it is pointed at.
+- The user guide covers the whole startup sequence — the sweep, the salvage policy, seat recovery, hygiene and
+  a recovery runbook — in *Startup self-healing and worktree management* (DOC-1, design §4.E).
+
 ### Changed
 - **A suite gate runs under an allowlist.** `gate_exec` passes a suite exactly `PATH`, `HOME`, `CI=true` and the
   `TMPDIR` its caller chose, plus the profile's approved toolchain variables (GATE-HERM-2, #164). `env -u` could
