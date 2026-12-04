@@ -174,5 +174,154 @@ check "9b" "locked missing worktree is not labeled missing" '! grep -F "[MISSING
 "$SWEEP" "$REPO9" --apply >/dev/null 2>&1 || true
 check "9c" "apply leaves the locked registration in place" 'git -C "$REPO9" worktree list | grep -q "wt-lockmiss"'
 
+# ── 10. --swarm-only: the blast radius is the swarm's own namespace (SWEEP-1)
+# A dead seat (pid evidence, no pane recorded) is swept; a foreign worktree, a
+# personal branch inside the worktrees dir, and a detached tree (the arbiter's
+# integration worktree shape) all survive --apply --force --swarm-only.
+REPO10="$TEST_DIR/repo10"; mkdir -p "$REPO10"
+git -C "$REPO10" init -q -b main
+git -C "$REPO10" config user.email t@example.com; git -C "$REPO10" config user.name T
+printf 'base10\n' > "$REPO10/f.txt"; git -C "$REPO10" add f.txt; git -C "$REPO10" commit -qm init10
+SLUG10=proj
+WT10_SWARM="$REPO10/.herdr-swarm/worktrees/arch_1"
+git -C "$REPO10" worktree add -q -b "swarm/${SLUG10}/arch_1" "$WT10_SWARM"
+WT10_FOREIGN="$TEST_DIR/wt10-foreign"
+git -C "$REPO10" branch foreign-m
+git -C "$REPO10" worktree add -q "$WT10_FOREIGN" foreign-m
+WT10_PERSONAL="$REPO10/.herdr-swarm/worktrees/personal"
+git -C "$REPO10" branch personal-dev
+git -C "$REPO10" worktree add -q "$WT10_PERSONAL" personal-dev
+WT10_DETACHED="$REPO10/.herdr-swarm/worktrees/integration"
+git -C "$REPO10" worktree add -q --detach "$WT10_DETACHED"
+printf '{"seats":[{"name":"arch_1","worktree_dir":"%s","pid":99999999}]}\n' \
+  "$WT10_SWARM" > "$REPO10/.herdr-swarm/seats.json"
+RC=0; OUT=$("$SWEEP" "$REPO10" --apply --force --swarm-only --slug "$SLUG10" 2>&1) || RC=$?
+check "10a" "--swarm-only apply exits 0" '[[ "$RC" -eq 0 ]]'
+check "10b" "dead seat (dead pid, no pane) is swept" '[[ ! -d "$WT10_SWARM" ]]'
+check "10c" "foreign worktree outside .herdr-swarm survives" '[[ -d "$WT10_FOREIGN" ]]'
+check "10d" "personal branch inside the worktrees dir survives" '[[ -d "$WT10_PERSONAL" ]]'
+check "10e" "detached tree inside the worktrees dir survives" '[[ -d "$WT10_DETACHED" ]]'
+check "10f" "merged swarm branch itself is kept (provision re-attaches)" \
+  'git -C "$REPO10" show-ref --verify --quiet refs/heads/swarm/proj/arch_1'
+
+# ── 11. fail-closed liveness (SWEEP-1 amendment 1): a stubbed herdr pane list
+STUBBIN="$TEST_DIR/herdr-bin"; mkdir -p "$STUBBIN"
+cat > "$STUBBIN/herdr" <<'STUB'
+#!/bin/sh
+# test stub: `pane list` is controlled by the environment
+if [ "$1" = "pane" ] && [ "$2" = "list" ]; then
+  if [ -n "${PANE_LIST_FAIL:-}" ]; then
+    printf 'stub: pane list failed\n' >&2
+    exit 1
+  fi
+  if [ -n "${PANE_LIST_JSON:-}" ]; then
+    printf '%s\n' "$PANE_LIST_JSON"
+  else
+    printf '{"result":{"panes":[]}}\n'
+  fi
+  exit 0
+fi
+exit 0
+STUB
+chmod +x "$STUBBIN/herdr"
+
+REPO11="$TEST_DIR/repo11"; mkdir -p "$REPO11"
+git -C "$REPO11" init -q -b main
+git -C "$REPO11" config user.email t@example.com; git -C "$REPO11" config user.name T
+printf 'base11\n' > "$REPO11/f.txt"; git -C "$REPO11" add f.txt; git -C "$REPO11" commit -qm init11
+SLUG11=proj
+mk_seat11() { # NAME -> worktree at .herdr-swarm/worktrees/NAME on swarm/proj/NAME
+  git -C "$REPO11" worktree add -q -b "swarm/${SLUG11}/$1" "$REPO11/.herdr-swarm/worktrees/$1"
+}
+mk_seat11 arch_dead
+printf 'dead-edit\n' >> "$REPO11/.herdr-swarm/worktrees/arch_dead/f.txt"
+printf 'untracked-dead\n' > "$REPO11/.herdr-swarm/worktrees/arch_dead/scratch-dead.txt"
+mk_seat11 arch_live
+mk_seat11 arch_livepid
+printf 'ahead\n' >> "$REPO11/.herdr-swarm/worktrees/arch_livepid/f.txt"
+git -C "$REPO11/.herdr-swarm/worktrees/arch_livepid" commit -qam ahead
+sleep 30 & LIVE_PID=$!
+jq -cn --arg d1 "$REPO11/.herdr-swarm/worktrees/arch_dead" \
+        --arg d2 "$REPO11/.herdr-swarm/worktrees/arch_live" \
+        --arg d3 "$REPO11/.herdr-swarm/worktrees/arch_livepid" \
+        --argjson pid "$LIVE_PID" \
+  '{seats:[{name:"arch_dead",worktree_dir:$d1,pane:"p-dead"},
+           {name:"arch_live",worktree_dir:$d2,pane:"p-live"},
+           {name:"arch_livepid",worktree_dir:$d3,pid:$pid,pane:"p-absent"}]}' \
+  > "$REPO11/.herdr-swarm/seats.json"
+RC=0; OUT=$(PANE_LIST_JSON='{"result":{"panes":[{"pane_id":"p-live","cwd":"/tmp"}]}}' \
+  PATH="$STUBBIN:$PATH" "$SWEEP" "$REPO11" --apply --force --swarm-only --slug "$SLUG11" 2>&1) || RC=$?
+SALVAGE_BR=$(git -C "$REPO11" for-each-ref --format='%(refname:short)' \
+  "refs/heads/salvage/${SLUG11}/arch_dead-*" | head -n1)
+check "11a" "liveness sweep exits 0" '[[ "$RC" -eq 0 ]]'
+check "11b" "dead-pane seat is swept" '[[ ! -d "$REPO11/.herdr-swarm/worktrees/arch_dead" ]]'
+check "11c" "salvage branch exists for the dead seat" '[[ -n "$SALVAGE_BR" ]]'
+check "11d" "salvage branch carries the tracked modification" \
+  'git -C "$REPO11" show "$SALVAGE_BR:f.txt" | grep -q dead-edit'
+check "11e" "auto-commit (add -A) carries the untracked file too" \
+  'git -C "$REPO11" show "$SALVAGE_BR:scratch-dead.txt" | grep -q untracked-dead'
+check "11f" "untracked cp -R copy lands in .herdr-swarm/salvage" \
+  'find "$REPO11/.herdr-swarm/salvage" -name scratch-dead.txt | grep -q .'
+check "11g" "audit note records the seat's branch" \
+  'grep -r "swarm/proj/arch_dead" "$REPO11/.herdr-swarm/salvage"/arch_dead-*/AUDIT.txt'
+check "11h" "stale branch is renamed into the salvage namespace" \
+  '! git -C "$REPO11" show-ref --verify --quiet refs/heads/swarm/proj/arch_dead'
+check "11i" "live-pane seat survives despite merged+clean (would be SAFE if dead)" \
+  '[[ -d "$REPO11/.herdr-swarm/worktrees/arch_live" ]]'
+check "11j" "live-pid seat survives despite absent pane and unmerged branch" \
+  '[[ -d "$REPO11/.herdr-swarm/worktrees/arch_livepid" ]]'
+kill "$LIVE_PID" 2>/dev/null || true
+wait "$LIVE_PID" 2>/dev/null || true
+
+# ── 11B. a failed pane query keeps every seat (fail-closed) with a warning
+REPO11B="$TEST_DIR/repo11b"; mkdir -p "$REPO11B"
+git -C "$REPO11B" init -q -b main
+git -C "$REPO11B" config user.email t@example.com; git -C "$REPO11B" config user.name T
+git -C "$REPO11B" commit -q --allow-empty -m init11b
+git -C "$REPO11B" worktree add -q -b "swarm/${SLUG11}/arch_q" "$REPO11B/.herdr-swarm/worktrees/arch_q"
+jq -cn --arg d "$REPO11B/.herdr-swarm/worktrees/arch_q" \
+  '{seats:[{name:"arch_q",worktree_dir:$d,pane:"p-x"}]}' > "$REPO11B/.herdr-swarm/seats.json"
+RC=0; OUT=$(PANE_LIST_FAIL=1 PATH="$STUBBIN:$PATH" \
+  "$SWEEP" "$REPO11B" --apply --force --swarm-only --slug "$SLUG11" 2>&1) || RC=$?
+check "11k" "query-failure seat is kept, not swept" '[[ -d "$REPO11B/.herdr-swarm/worktrees/arch_q" ]]'
+check "11l" "query failure exits 0 (warn, not fail)" '[[ "$RC" -eq 0 ]]'
+check "11m" "warning names the seat and the failed probe" \
+  'grep -q "arch_q" <<<"$OUT" && grep -qi "pane query failed" <<<"$OUT"'
+
+# ── 12. clean-but-unmerged dead seat: renamed into salvage and removed (design §4.B)
+REPO12="$TEST_DIR/repo12"; mkdir -p "$REPO12"
+git -C "$REPO12" init -q -b main
+git -C "$REPO12" config user.email t@example.com; git -C "$REPO12" config user.name T
+printf 'base12\n' > "$REPO12/f.txt"; git -C "$REPO12" add f.txt; git -C "$REPO12" commit -qm init12
+git -C "$REPO12" worktree add -q -b "swarm/${SLUG11}/arch_cu" "$REPO12/.herdr-swarm/worktrees/arch_cu"
+printf 'cu-work\n' >> "$REPO12/.herdr-swarm/worktrees/arch_cu/f.txt"
+git -C "$REPO12/.herdr-swarm/worktrees/arch_cu" commit -qam cu
+jq -cn --arg d "$REPO12/.herdr-swarm/worktrees/arch_cu" \
+  '{seats:[{name:"arch_cu",worktree_dir:$d,pane:"p-z"}]}' > "$REPO12/.herdr-swarm/seats.json"
+PATH="$STUBBIN:$PATH" "$SWEEP" "$REPO12" --apply --force --swarm-only --slug "$SLUG11" >/dev/null 2>&1 || true
+CU_BR=$(git -C "$REPO12" for-each-ref --format='%(refname:short)' \
+  "refs/heads/salvage/${SLUG11}/arch_cu-*" | head -n1)
+check "12a" "clean unmerged dead seat worktree is removed" \
+  '[[ ! -d "$REPO12/.herdr-swarm/worktrees/arch_cu" ]]'
+check "12b" "its branch is renamed into the salvage namespace" \
+  '[[ -n "$CU_BR" ]] && ! git -C "$REPO12" show-ref --verify --quiet refs/heads/swarm/proj/arch_cu'
+check "12c" "the unmerged commit survives on the salvage branch" \
+  'git -C "$REPO12" show "$CU_BR:f.txt" | grep -q cu-work'
+# a fresh dead seat, swept without --force, is preserved (no data loss path)
+git -C "$REPO12" worktree add -q -b "swarm/${SLUG11}/arch_nf" "$REPO12/.herdr-swarm/worktrees/arch_nf"
+printf 'nf-work\n' >> "$REPO12/.herdr-swarm/worktrees/arch_nf/f.txt"
+git -C "$REPO12/.herdr-swarm/worktrees/arch_nf" commit -qam nf
+jq -cn --arg d "$REPO12/.herdr-swarm/worktrees/arch_nf" \
+  '{seats:[{name:"arch_nf",worktree_dir:$d,pane:"p-z2"}]}' > "$REPO12/.herdr-swarm/seats.json"
+PATH="$STUBBIN:$PATH" "$SWEEP" "$REPO12" --apply --swarm-only --slug "$SLUG11" >/dev/null 2>&1 || true
+check "12d" "without --force the unmerged dead seat is preserved" \
+  '[[ -d "$REPO12/.herdr-swarm/worktrees/arch_nf" ]]'
+
+# ── 13. startup wiring (design §4.A.3) and the command reference (§4.E.2)
+check "13a" "supervisor invokes the sweep pre-seating with --apply --force --swarm-only" \
+  'grep -n -- "--apply --force --swarm-only" "$SCRIPT_DIR/herdr-loop-swarm.sh" | grep -q "worktree-sweep.sh"'
+check "13b" "CLAUDE.md documents worktree-sweep.sh" \
+  'grep -q "worktree-sweep.sh" "$SCRIPT_DIR/CLAUDE.md"'
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]] || exit 1
