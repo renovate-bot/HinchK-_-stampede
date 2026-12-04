@@ -207,16 +207,19 @@ if (( SWARM_ONLY )); then
 fi
 
 # ── seat ledger (SWEEP-1: liveness, not trust) ─────────────────────────────
-# One TSV row per seat whose worktree still exists: canonical dir, name, pane,
-# pid. The pid column is optional in the ledger (absent today); 0 = absent.
-SEAT_TSV=""
+# One row per seat whose worktree still exists: canonical dir, name, pane,
+# pid — pipe-separated, the seat-ledger convention. NOT tab-separated: tab is
+# IFS whitespace, so `read` collapses the consecutive tabs an empty pane field
+# produces and slides the pid into the pane column (a seat that then looks
+# pane-recorded on herdr-less hosts, like CI).
+SEAT_ROWS=""
 if [[ -f "$ROOT_WT/.herdr-swarm/seats.json" ]]; then
-  while IFS=$'\t' read -r s_dir s_name s_pane s_pid; do
+  while IFS='|' read -r s_dir s_name s_pane s_pid; do
     [[ -n "$s_dir" && -d "$s_dir" ]] || continue
     s_dir=$(cd "$s_dir" && pwd -P)
-    SEAT_TSV+="${s_dir}"$'\t'"${s_name}"$'\t'"${s_pane}"$'\t'"${s_pid}"$'\n'
+    SEAT_ROWS+="${s_dir}|${s_name}|${s_pane}|${s_pid}"$'\n'
   done < <(jq -r '.seats[]? | [(.worktree_dir // ""), (.name // ""), (.pane // ""),
-                     (if .pid then (.pid | tostring) else "0" end)] | @tsv' \
+                     (if .pid then (.pid | tostring) else "0" end)] | join("|")' \
                "$ROOT_WT/.herdr-swarm/seats.json" 2>/dev/null || true)
 fi
 
@@ -257,12 +260,12 @@ pane_in_list() { # PANE
 seat_state() { # DIR
   local row seat_pane seat_pid pid_dead=0
   SEAT_NAME=""; SEAT_WHY=""; SEAT_UNVERIFIABLE=0
-  row=$(awk -F'\t' -v d="$1" '$1 == d {print; exit}' <<<"$SEAT_TSV")
+  row=$(awk -F'|' -v d="$1" '$1 == d {print; exit}' <<<"$SEAT_ROWS")
   if [[ -z "$row" ]]; then
     SEAT_STATE=none
     return 0
   fi
-  IFS=$'\t' read -r _ SEAT_NAME seat_pane seat_pid <<<"$row"
+  IFS='|' read -r _ SEAT_NAME seat_pane seat_pid <<<"$row"
   if [[ -n "$seat_pid" && "$seat_pid" != 0 ]] && kill -0 "$seat_pid" 2>/dev/null; then
     SEAT_STATE=live
     SEAT_WHY="holder pid ${seat_pid} alive"
@@ -363,7 +366,7 @@ for ((i = 0; i < TOTAL; i++)); do
   # dead seats fall through to the normal classification.
   dead_seat=0
   if (( ! SWARM_ONLY )); then
-    if [[ -n "$SEAT_TSV" ]] && awk -F'\t' -v d="$wt_canon" '$1 == d {found=1} END{exit !found}' <<<"$SEAT_TSV"; then
+    if [[ -n "$SEAT_ROWS" ]] && awk -F'|' -v d="$wt_canon" '$1 == d {found=1} END{exit !found}' <<<"$SEAT_ROWS"; then
       COUNT_SEAT=$((COUNT_SEAT + 1))
       printf '  %-12s %s [%s @ %s] (live seat in seats.json - preserved)\n' "[SEAT]" "$wt" "$branch" "$short_head"
       continue
