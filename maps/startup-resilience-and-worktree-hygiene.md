@@ -9,7 +9,7 @@ Goal: `stampede up` is self-healing. Pre-flight worktree reconciliation with fai
 | [SWEEP-1](tickets/sweep-1-startup-worktree-reconciliation.md) | §4.A+§4.B, amendments 1–2: swarm-scoped auto-sweep, fail-closed liveness, auto-commit salvage | resolved (PR #191, 433da58) |
 | [SEAT-1](tickets/seat-1-self-healing-seating.md) | §4.C, amendments 3–4: self-healing seating, all four abort sites retryable | resolved (PR #193, 32db5bf) |
 | [SWEEP-2](tickets/sweep-2-dirty-path-dead-seat-gate.md) | SWEEP-1 post-merge review defect: dirty path needs the dead-seat gate under `--swarm-only` | resolved (PR #195, 42f6d95) |
-| [SALV-1](tickets/salv-1-one-salvage.md) | architecture review #3 phase B: one `worktree_salvage` core shared by sweep and teardown (amendment 2 everywhere) | in_progress |
+| [SALV-1](tickets/salv-1-one-salvage.md) | architecture review #3 phase B: one `worktree_salvage` core shared by sweep and teardown (amendment 2 everywhere) | resolved (PR #196, e8c982c) |
 | [HYG-1](tickets/hyg-1-startup-hygiene.md) | §4.D.1–2 minus flags (amendments 5, 8): startup lock/gate-tmp hygiene | backlog |
 | [DOC-1](tickets/doc-1-startup-self-healing-user-docs.md) | §4.E: user-guide self-healing section | backlog |
 

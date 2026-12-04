@@ -2,7 +2,7 @@
 id: SWEEP-2
 title: "Dirty-path dead-seat gate: no force-salvage without death evidence under --swarm-only"
 type: wayfinder:defect
-status: in_progress
+status: resolved
 assignee: arch
 owns: scripts/worktree-sweep.sh, tests/test_worktree_sweep.sh
 parent: maps/startup-resilience-and-worktree-hygiene.md
@@ -31,3 +31,9 @@ The seat classification (`scripts/worktree-sweep.sh` `:396-401`) documents the `
 bash tests/test_worktree_sweep.sh
 make check   # lint at the CI pin via scripts/ci-local.sh --gnu-sim --strict
 ```
+
+## Resolution
+
+- **Landed on main**: PR [#195](https://github.com/HinchK/stampede/pull/195) (merge `42f6d95`, 2026-12-04), built in-session on branch `sweep-2/dirty-path-gate`; branch and worktree deleted after merge. The same PR carried the docs-truth commit resolving SEAT-1's ticket and map row.
+- **Verification receipts**: `test_worktree_sweep.sh` green with the three new cells (unledgered dirty survives `--apply --force --swarm-only` with the fail-closed warning; dead-seat dirty still force-salvaged with recoverable content; manual force sweep unaffected); `make test` 35/35; `scripts/ci-local.sh --gnu-sim --strict` rc=0.
+- This resolution commit itself is the deferred docs-truth fix: the map row was updated in PR #195 but the ticket status was left `in_progress`, which the partition check surfaced as a stale active-ticket conflict against SALV-1.
