@@ -443,12 +443,20 @@ for ((i = 0; i < TOTAL; i++)); do
     REMOVE_BRANCHES+=("$branch")
   elif [[ $is_dirty -eq 1 ]]; then
     COUNT_DIRTY=$((COUNT_DIRTY + 1))
-    if [[ $FORCE -eq 1 ]]; then
+    # SWEEP-2: dirty is not enough to condemn under --swarm-only. The `none`
+    # case above promises "dirty or unmerged work is preserved" on a missing
+    # ledger row, and amendment 1 requires positive death evidence — a
+    # sibling swarm's live seat must never be salvaged out from under it.
+    # Manual sweeps (no --swarm-only) keep the operator's explicit --force.
+    if [[ $FORCE -eq 1 && ( $SWARM_ONLY -eq 0 || $dead_seat -eq 1 ) ]]; then
       printf '  %-12s %s [%s @ %s] (%s - will salvage/prune)\n' "[DIRTY!]" "$wt" "$branch" "$short_head" "$dirty_desc"
       REMOVE_FORCE_PATHS+=("$wt")
       REMOVE_FORCE_BRANCHES+=("$branch")
     else
       printf '  %-12s %s [%s @ %s] (%s - preserved)\n' "[DIRTY]" "$wt" "$branch" "$short_head" "$dirty_desc"
+      if [[ $FORCE -eq 1 ]]; then
+        printf 'worktree-sweep: WARNING: %s kept dirty — liveness not established (fail-closed)\n' "$wt" >&2
+      fi
     fi
   else
     if [[ $dead_seat -eq 1 && $FORCE -eq 1 && $SWARM_ONLY -eq 1 ]]; then
