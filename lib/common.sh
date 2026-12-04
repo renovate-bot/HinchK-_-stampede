@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # lib/common.sh — Shared helpers for the swarm libraries
 # Sourced by: lib/profile.sh, lib/config.sh, lib/briefs.sh, lib/lifecycle.sh,
-#             lib/quota.sh
+#             lib/quota.sh, lib/seating.sh
 #
 # Provides:
 #   slugify: Herdr-legal agent-name slug emitter (grammar ^[a-z][a-z0-9_-]*$,
 #            empirically established in docs/findings/herdr-semantics.md §C)
+#   say/step/note/warn/good/bad: the console output vocabulary every entry
+#            point and lib/seating.sh speak (SEATMOD-1)
 #   herdr_has_wait_output: once-per-process `pane wait-output` capability
 #            probe (HERDR-2 / ADR 0017 D5)
 #   gate_exec, resolve_gate_timeout: the hermetic, bounded suite gate
@@ -66,6 +68,21 @@ telemetry_session_id() { # STATE_DIR
   printf 'swarm-%s\n' "$(date +%Y%m%d-%H%M%S)" > "$f"
   cat "$f"
 }
+
+# ── console output helpers (SEATMOD-1) ──────────────────────────────────────
+# The shared step/note/warn/good/bad vocabulary, moved out of
+# herdr-loop-swarm.sh so lib/seating.sh can speak it too. Colors belong to
+# the caller — the boot script probes tput once before any output — so the
+# ${VAR:-} guards keep every definition expansion-safe under `set -u` even
+# when sourced before a terminal probe has run. A script that defines its
+# own versions after sourcing this file simply overrides them.
+
+say()   { printf '  %s\n' "$1"; }
+step()  { printf '  %s•%s %s\n' "${BLUE:-}" "${RESET:-}" "$1"; }
+note()  { printf '  %s%s%s\n' "${DIM:-}" "$1" "${RESET:-}"; }
+warn()  { printf '  %s⚠ %s%s\n' "${YELLOW:-}" "$1" "${RESET:-}"; }
+good()  { printf '  %s✓ %s%s\n' "${GREEN:-}" "$1" "${RESET:-}"; }
+bad()   { printf '  %s✖ %s%s\n' "${RED:-}" "$1" "${RESET:-}" >&2; }
 
 # ── herdr pane wait-output capability (HERDR-2 / ADR 0017 D5) ───────────────
 # Single-target output waits should block on `herdr pane wait-output` instead
