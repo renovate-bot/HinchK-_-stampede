@@ -9,6 +9,7 @@ import concurrent.futures
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 
@@ -170,9 +171,12 @@ arbiter_unlock "$STATE_DIR" queue.lock
     gate_entered, gate_release = Path(tmp)/'gate-entered', Path(tmp)/'gate-release'
     os.mkfifo(gate_entered)
     os.mkfifo(gate_release)
+    # The gate is hermetic (GATE-HERM-2): the command sees PATH, HOME, CI, TMPDIR
+    # and the profile's toolchain variables, nothing else from here. So the
+    # hand-off paths go into the command itself, not into its environment.
     drain = subprocess.Popen(['/bin/bash', str(root/'lib/arbiter.sh'), 'drain'],
-        env={**env, 'GATE_ENTERED': str(gate_entered), 'GATE_RELEASE': str(gate_release),
-             'TEST_CMD': 'printf ready > "$GATE_ENTERED"; read -r token < "$GATE_RELEASE"'},
+        env={**env, 'TEST_CMD': 'printf ready > %s; read -r token < %s'
+             % (shlex.quote(str(gate_entered)), shlex.quote(str(gate_release)))},
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     with gate_entered.open() as handle:
         assert handle.read() == 'ready'

@@ -41,11 +41,12 @@ cks()  { # STRING-TICKET WANT_STATUS LABEL — repo ticket ids are strings (P3-4
 # shellcheck disable=SC1091  # sibling lib under test
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib/arbiter.sh"
 
-# The gate under test bounds every run with timeout(1), and macOS ships none.
-# Fail once, with the remedy, instead of cascading into a dozen downstream
-# assertion failures that all blame the arbiter for a missing binary (DOG-15).
-if ! resolve_timeout; then
-  printf 'test_arbiter: cannot run — no runnable timeout(1) (remedy above)\n' >&2
+# The gate under test needs a bound: timeout(1), gtimeout(1), or the Python
+# fallback in lib/gate_timeout.py (GATE-HERM-2). Fail once, with the remedy,
+# instead of cascading into a dozen downstream assertion failures that all
+# blame the arbiter for a missing binary (DOG-15).
+if ! resolve_gate_timeout; then
+  printf 'test_arbiter: cannot run — no runnable timeout(1) and no Python for lib/gate_timeout.py (remedy above)\n' >&2
   exit 1
 fi
 
@@ -812,6 +813,118 @@ TEST_CMD="exit 0" STATE_DIR="$DL_STATE" arbiter_drain 2>/dev/null   # own gate: 
 dl_status() { jq -r -s --arg t "$1" 'map(select((.ticket|tostring) == $t)) | .[-1].status' "$DL_STATE/integration.jsonl"; }
 check "head-of-line conflict is recorded" '[[ $(dl_status 240) == conflict ]]'
 check "independent record behind the conflict integrates in the same pass" '[[ $(dl_status 241) == integrated ]]'
+
+# ── 22. the bound and the profile, through arbiter_drain (GATE-HERM-2) ─────
+# With timeout(1) and gtimeout(1) hidden, lib/gate_timeout.py is the only
+# bound left, so every gate in this section runs through the fallback.
+# shellcheck disable=SC1091  # shared test helper
+source "$(dirname "${BASH_SOURCE[0]}")/helpers/timeout-fixture.sh"
+unset TIMEOUT_BIN GATE_TIMEOUT_KIND GATE_TIMEOUT_BIN GATE_TIMEOUT_PY   # nothing earlier may have pinned a binary
+G22_REAL_PATH="$PATH"
+G22_FIX="$TEST_DIR/nopath"
+hide_timeout_binaries "$G22_FIX"
+# The suite the gate runs: it records, in its own TMPDIR, that directory and
+# what it was allowed to see.
+cat > "$TEST_DIR/g22-check.sh" <<'G22CHK'
+#!/bin/sh
+printf '%s\n' "$TMPDIR" > "$TMPDIR/tmpdir"
+printf '%s|%s|%s|%s|%s\n' "${PROFILE_VAR:-}" "${LIT:-}" "${REPO_DIR:-}" "${PROJECT_SLUG:-}" "${CI:-}" > "$TMPDIR/env"
+exit 0
+G22CHK
+git -C "$REPO" worktree add -q --detach "$TEST_DIR/w22" "swarm/ptest/integration"
+cp "$TEST_DIR/g22-check.sh" "$TEST_DIR/w22/check.sh"
+SHA_22=$(commit_at "$TEST_DIR/w22" "seat-i work")
+g22_status() { jq -r -s --arg t "$2" 'map(select((.ticket|tostring) == $t)) | .[-1].status // "none"' "$1/integration.jsonl" 2>/dev/null || printf 'err'; }
+g22_ck() { # STATE_DIR TICKET WANT_STATUS LABEL
+  got=$(g22_status "$1" "$2")
+  if [[ "$got" == "$3" ]]; then ok "$4"; else bad "$4 (wanted $3, got $got)"; fi
+}
+g22_log() { ls -t "$1"/gate-logs/arbiter-"$2"-*.log 2>/dev/null | head -n 1; }
+g22_ref() { git -C "$REPO" rev-parse "$IREF"; }
+
+export PATH="$G22_FIX"
+( ! command -v timeout && ! command -v gtimeout ) \
+  && ok "22a the fixture hides timeout(1) and gtimeout(1)" || bad "22a the fixture does not hide the binaries"
+( resolve_gate_timeout && [[ "$GATE_TIMEOUT_KIND" == python ]] ) \
+  && ok "22a the arbiter's only bound here is lib/gate_timeout.py" || bad "22a the resolver did not pick the fallback"
+
+# a. The suite starts, and the integration gate gets a TMPDIR of its own.
+G22A="$TEST_DIR/g22a"
+STATE_DIR="$G22A" arbiter_enqueue 250 seat-i "$SHA_22" >/dev/null 2>&1
+STATE_DIR="$G22A" arbiter_drain 2>/dev/null
+g22_ck "$G22A" 250 integrated "22a the suite starts through arbiter_drain with only lib/gate_timeout.py to bound it"
+check "22a the integration gate runs with its own TMPDIR" \
+  '[[ "$(cat "$G22A/gate-tmp/integration/tmpdir")" == "$G22A/gate-tmp/integration" ]]'
+check "22a a missing default profile is one line at the end of the gate log" \
+  '[[ "$(tail -n 1 "$(g22_log "$G22A" 250)")" == "gate: profile $REPO/.herdr-swarm/profile.env not found — no toolchain variables passed" ]]'
+
+# b. Timeout through the fallback: undetermined, exit code 124, ref unmoved.
+printf '#!/bin/sh\nsleep 5\n' > "$TEST_DIR/w22/check.sh"
+SHA_22T=$(commit_at "$TEST_DIR/w22" "slow suite")
+G22B="$TEST_DIR/g22b"
+STATE_DIR="$G22B" arbiter_enqueue 251 seat-i "$SHA_22T" >/dev/null 2>&1
+REF_22B=$(g22_ref)
+T22=$(SUITE_TIMEOUT_S=1 STATE_DIR="$G22B" arbiter_drain 2>&1 >/dev/null)
+g22_ck "$G22B" 251 queued "22b an over-deadline suite through the fallback leaves the record queued"
+check "22b the fallback's expiry is UNDETERMINED, and records exit code 124" \
+  '[[ "$T22" == *"UNDETERMINED"*"timed out"* ]] &&
+   jq -es "any(.[]; .ticket == \"251\" and .status == \"queued\" and .gate.result == \"undetermined\" and .gate.exit_code == 124)" "$G22B/integration.jsonl" >/dev/null'
+check "22b the ref is unmoved" '[[ "$(g22_ref)" == "$REF_22B" ]]'
+
+# c. Nothing usable at the gate: the binaries are hidden and the fallback
+#    runner is absent. PYTHON_BIN=/nonexistent cannot stage this: the arbiter
+#    maintains its own locks through the same interpreter (_arb_reap_lock),
+#    so a host without Python never loads the arbiter at all. A missing runner
+#    has to be "cannot run": as an exit 2 it would be read as a failing suite.
+cp "$TEST_DIR/g22-check.sh" "$TEST_DIR/w22/check.sh"
+printf 'c\n' > "$TEST_DIR/w22/c.txt"
+SHA_22C=$(commit_at "$TEST_DIR/w22" "seat-i work, again")
+mkdir -p "$TEST_DIR/g22-empty-lib"
+G22C="$TEST_DIR/g22c"
+C22_ERR=$(
+  export _COMMON_DIR="$TEST_DIR/g22-empty-lib"
+  STATE_DIR="$G22C" arbiter_enqueue 252 seat-i "$SHA_22C" >/dev/null 2>&1
+  STATE_DIR="$G22C" arbiter_drain 2>&1 >/dev/null
+)
+g22_ck "$G22C" 252 queued "22c nothing usable leaves the record queued"
+check "22c the inconclusive gate carries no exit code and no log" \
+  'jq -es "any(.[]; .ticket == \"252\" and .status == \"queued\" and .gate.result == \"undetermined\" and .gate.exit_code == null and .gate.log == null)" "$G22C/integration.jsonl" >/dev/null'
+check "22c the ref is unmoved" '[[ "$(g22_ref)" == "$REF_22B" ]]'
+check "22c no RED is recorded for a tree the gate never measured" \
+  '[[ $(jq -s "[.[] | select(.ticket == \"252\" and .status == \"integration_red\")] | length" "$G22C/integration.jsonl") == 0 ]]'
+check "22c the remedy names all three ways to bound a gate" \
+  '[[ "$C22_ERR" == *"TIMEOUT_BIN="* && "$C22_ERR" == *coreutils* && "$C22_ERR" == *"lib/gate_timeout.py"* ]]'
+
+# d. An explicit TIMEOUT_BIN stays strict though the fallback is available.
+G22D="$TEST_DIR/g22d"
+(
+  export TIMEOUT_BIN=/nonexistent
+  STATE_DIR="$G22D" arbiter_enqueue 253 seat-i "$SHA_22C" >/dev/null 2>&1
+  STATE_DIR="$G22D" arbiter_drain 2>/dev/null
+)
+g22_ck "$G22D" 253 queued "22d TIMEOUT_BIN=/nonexistent leaves the record queued though Python is available"
+check "22d the ref is unmoved" '[[ "$(g22_ref)" == "$REF_22B" ]]'
+
+# e. A standalone drain reads the default profile: approved variables reach
+#    the suite, denied ones do not, and REPO_DIR stays absent.
+mkdir -p "$REPO/.herdr-swarm"
+cat > "$REPO/.herdr-swarm/profile.env" <<'G22PRF'
+PROFILE_VAR="from-profile"
+TOOLCHAIN_VARS="PROFILE_VAR LIT=lit-value REPO_DIR=/leak PROJECT_SLUG=leak HERDR_X=1"
+G22PRF
+printf 'e\n' > "$TEST_DIR/w22/e.txt"
+SHA_22E=$(commit_at "$TEST_DIR/w22" "seat-i work, once more")
+G22E="$TEST_DIR/g22e"
+STATE_DIR="$G22E" arbiter_enqueue 254 seat-i "$SHA_22E" >/dev/null 2>&1
+STATE_DIR="$G22E" arbiter_drain 2>/dev/null
+g22_ck "$G22E" 254 integrated "22e a standalone drain gates through the suite with the default profile"
+check "22e the profile's approved variables reach the suite, denied ones do not, and REPO_DIR is absent" \
+  '[[ "$(cat "$G22E/gate-tmp/integration/env")" == "from-profile|lit-value|||true" ]]'
+check "22e the gate log names what the profile passed" \
+  '[[ "$(tail -n 1 "$(g22_log "$G22E" 254)")" == "gate: profile $REPO/.herdr-swarm/profile.env passed: PROFILE_VAR LIT" ]]'
+rm -f "$REPO/.herdr-swarm/profile.env"
+
+export PATH="$G22_REAL_PATH"
 
 # ── summary ────────────────────────────────────────────────────────────────
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"

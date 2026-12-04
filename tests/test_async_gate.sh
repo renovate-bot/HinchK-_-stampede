@@ -81,11 +81,12 @@ export CONFIG_REVIEW_LOOP=0
 # sibling suites do (test_review_authorization.sh, test_manual_arbiter.sh).
 export CONFIG_BOUNDED_LOOPER=0
 
-# Every gate this suite exercises bounds its run with timeout(1), which macOS
-# does not ship. Fail once with the remedy rather than cascading into a dozen
-# failures that all blame the supervisor for a missing binary (DOG-15).
-if ! resolve_timeout; then
-  printf 'test_async_gate: cannot run — no runnable timeout(1) (remedy above)\n' >&2
+# Every gate this suite exercises needs a bound: timeout(1), gtimeout(1), or
+# the Python fallback in lib/gate_timeout.py (GATE-HERM-2). Fail once with the
+# remedy rather than cascading into a dozen failures that all blame the
+# supervisor for a missing binary (DOG-15).
+if ! resolve_gate_timeout; then
+  printf 'test_async_gate: cannot run — no runnable timeout(1) and no Python for lib/gate_timeout.py (remedy above)\n' >&2
   exit 1
 fi
 
@@ -1040,6 +1041,136 @@ dj=$(jq -s '[.[] | select(.ticket == "DJ-1" or .ticket == "DJ-2")] | length' "$L
 [[ "$dj" == 2 ]] \
   && assert_ok 20a "second pass does not re-judge skipped or base_red" \
   || assert_bad 20a "re-judged rows=$dj"
+
+# ── 21: the bound and the profile, through the real entry points (GATE-HERM-2)
+# With timeout(1) and gtimeout(1) hidden, lib/gate_timeout.py is the only
+# bound left, so every gate in this section runs through the fallback.
+# shellcheck disable=SC1091  # shared test helper
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/helpers/timeout-fixture.sh"
+G21_REAL_PATH="$PATH"
+G21_REAL_PY="${PYTHON_BIN:-}"
+G21_REAL_LOOP="${CONFIG_REVIEW_LOOP:-}"
+export CONFIG_REVIEW_LOOP=0
+G21_FIX="$TEST_DIR/nopath"
+hide_timeout_binaries "$G21_FIX"
+unset TIMEOUT_BIN GATE_TIMEOUT_KIND GATE_TIMEOUT_BIN GATE_TIMEOUT_PY   # nothing earlier may have pinned a binary
+# The suite the gates run: it records, in its own TMPDIR, that directory and
+# what it was allowed to see.
+G21_BODY=$(cat <<'G21CHK'
+printf '%s\n' "$TMPDIR" > "$TMPDIR/tmpdir"
+printf '%s|%s|%s|%s|%s\n' "${PROFILE_VAR:-}" "${LIT:-}" "${REPO_DIR:-}" "${PROJECT_SLUG:-}" "${CI:-}" > "$TMPDIR/env"
+G21CHK
+)
+g21_gate() { # [PRELUDE] — a new seat-b commit whose gate records first, then runs PRELUDE; prints the sha
+  # The parent sha makes every commit distinct: this runs in a command
+  # substitution, so a counter would never advance.
+  { printf '#!/bin/sh\n# g21 %s\n%s\n' "$(git -C "$WTB" rev-parse HEAD)" "$G21_BODY"; [[ -n "${1:-}" ]] && printf '%s\n' "$1"; printf 'exit 0\n'; } > "$WTB/gate.sh"
+  git -C "$WTB" add -A
+  git -C "$WTB" -c user.email=t@t -c user.name=t commit -q -m "g21 gate" >/dev/null
+  git -C "$WTB" rev-parse HEAD
+}
+g21_clear() { rm -f "$STATE/gate-tmp/seat-b/tmpdir" "$STATE/gate-tmp/seat-b/env" "$STATE/gate-tmp/integration/tmpdir" "$STATE/gate-tmp/integration/env"; }
+g21_rows() { jq -s --arg t "$1" '[.[] | select((.ticket|tostring) == $t)] | length' "$LOG" 2>/dev/null || printf 'err'; }
+
+export PATH="$G21_FIX"
+( ! command -v timeout && ! command -v gtimeout ) \
+  && assert_ok 21a1 "the fixture hides timeout(1) and gtimeout(1)" \
+  || assert_bad 21a1 "the fixture does not hide the binaries"
+( resolve_gate_timeout && [[ "$GATE_TIMEOUT_KIND" == python ]] ) \
+  && assert_ok 21a2 "the supervisor's only bound here is lib/gate_timeout.py" \
+  || assert_bad 21a2 "the resolver did not pick the fallback"
+
+# a. async: gate_spawn, then gate_reap.
+SHA_21A=$(g21_gate); g21_clear
+GATE_CONCURRENCY=2
+VERDICT_B="ARCH DONE #G21A $SHA_21A"
+harvest_verdicts >/dev/null 2>&1
+reap_until G21A green 20
+expect 21a3 "$(last_suite_of G21A)" green "gate_spawn then gate_reap record green through the fallback"
+[[ -f "$STATE/gate-tmp/seat-b/tmpdir" ]] \
+  && assert_ok 21a4 "the suite really started: its marker sits in its TMPDIR" \
+  || assert_bad 21a4 "no marker from the suite"
+expect 21a5 "$(cat "$STATE/gate-tmp/seat-b/tmpdir" 2>/dev/null)" "$STATE/gate-tmp/seat-b" "the worker gate gets the seat's own TMPDIR"
+
+# b. the inline path in harvest_verdicts.
+SHA_21I=$(g21_gate); g21_clear
+GATE_CONCURRENCY=0
+VERDICT_B="ARCH DONE #G21I $SHA_21I"
+harvest_verdicts >/dev/null 2>&1
+expect 21b1 "$(last_suite_of G21I)" green "the inline path records green through the fallback"
+expect 21b2 "$(cat "$STATE/gate-tmp/seat-b/tmpdir" 2>/dev/null)" "$STATE/gate-tmp/seat-b" "inline: the suite ran in the seat's own TMPDIR"
+
+# c. Nothing usable: nothing is spawned, nothing is RED, and the verdict waits.
+SHA_21N=$(g21_gate); g21_clear
+export PYTHON_BIN=/nonexistent
+GATE_CONCURRENCY=2
+VERDICT_B="ARCH DONE #G21N $SHA_21N"
+harvest_verdicts >/dev/null 2>&1
+n21=$(g21_rows G21N)
+[[ "$n21" == 0 && "$(gate_running_count)" == 0 && ! -e "$STATE/gate-tmp/seat-b/tmpdir" ]] \
+  && assert_ok 21c1 "async: with nothing to bound the gate, nothing is spawned and no verdict is recorded" \
+  || assert_bad 21c1 "rows=$n21 running=$(gate_running_count)"
+GATE_CONCURRENCY=0
+harvest_verdicts >/dev/null 2>&1
+expect 21c2 "$(g21_rows G21N)" 0 "inline: the verdict is deferred, never recorded as RED"
+if [[ -n "$G21_REAL_PY" ]]; then export PYTHON_BIN="$G21_REAL_PY"; else unset PYTHON_BIN; fi
+harvest_verdicts >/dev/null 2>&1
+expect 21c3 "$(last_suite_of G21N)" green "once a bound is back, the deferred verdict is judged"
+
+# d. A worker gate and the integration gate at the same time, each in the
+#    TMPDIR its caller passed.
+SHA_21C=$(g21_gate 'sleep 5'); g21_clear
+GATE_CONCURRENCY=2
+VERDICT_B="ARCH DONE #G21C $SHA_21C"
+harvest_verdicts >/dev/null 2>&1                    # the worker gate is now running (5s)
+git -C "$RD" worktree add -q --detach "$TEST_DIR/w21int" "refs/heads/swarm/${PROJECT_SLUG}/integration"
+{ printf '#!/bin/sh\n%s\nexit 0\n' "$G21_BODY"; } > "$TEST_DIR/w21int/gate.sh"
+git -C "$TEST_DIR/w21int" add -A
+git -C "$TEST_DIR/w21int" -c user.email=t@t -c user.name=t commit -q -m "g21 integration gate"
+SHA_21Z=$(git -C "$TEST_DIR/w21int" rev-parse HEAD)
+jq -s -c 'map(select(.status != "queued")) | .[]' "$Q" > "$Q.tmp" && mv "$Q.tmp" "$Q"   # earlier sections leave queued records ahead of ours
+arbiter_enqueue G21Z seat-z "$SHA_21Z" >/dev/null 2>&1
+arbiter_drain >/dev/null 2>&1 || true                # returns inside the worker gate's 5s
+gate_job_running G21C "$SHA_21C" \
+  && assert_ok 21d1 "the integration gate ran while the worker gate was still running" \
+  || assert_bad 21d1 "no overlap: the worker gate had already finished"
+expect 21d2 "$(cat "$STATE/gate-tmp/seat-b/tmpdir" 2>/dev/null)" "$STATE/gate-tmp/seat-b" "worker gate: the seat's TMPDIR"
+expect 21d3 "$(cat "$STATE/gate-tmp/integration/tmpdir" 2>/dev/null)" "$STATE/gate-tmp/integration" "integration gate: its own TMPDIR"
+[[ "$(cat "$STATE/gate-tmp/seat-b/tmpdir" 2>/dev/null)" != "$(cat "$STATE/gate-tmp/integration/tmpdir" 2>/dev/null)" ]] \
+  && assert_ok 21d4 "the two gates running at once did not share a TMPDIR" \
+  || assert_bad 21d4 "the gates shared a TMPDIR"
+reap_until G21C green 20
+expect 21d5 "$(last_suite_of G21C)" green "the worker gate records green once it finishes"
+
+# e. The profile's TOOLCHAIN_VARS reach the worker gate and the integration
+#    gate alike; a denied token reaches neither.
+cat >> "$STATE/profile.env" <<'G21PRF'
+PROFILE_VAR="from-profile"
+TOOLCHAIN_VARS="PROFILE_VAR LIT=lit-value REPO_DIR=/leak PROJECT_SLUG=leak HERDR_X=1"
+G21PRF
+SHA_21P=$(g21_gate); g21_clear
+GATE_CONCURRENCY=0
+VERDICT_B="ARCH DONE #G21P $SHA_21P"
+harvest_verdicts >/dev/null 2>&1
+expect 21e1 "$(last_suite_of G21P)" green "worker gate is green with a profile that names toolchain variables"
+expect 21e2 "$(cat "$STATE/gate-tmp/seat-b/env" 2>/dev/null)" "from-profile|lit-value|||true" "worker gate: approved variables pass, denied ones do not, REPO_DIR is absent"
+expect 21e3 "$(tail -n 1 "$STATE/gate-logs/seat-b-${SHA_21P}.log" 2>/dev/null)" "gate: profile $STATE/profile.env passed: PROFILE_VAR LIT" "worker gate log names what the profile passed"
+printf 'y\n' > "$TEST_DIR/w21int/y.txt"
+git -C "$TEST_DIR/w21int" add -A
+git -C "$TEST_DIR/w21int" -c user.email=t@t -c user.name=t commit -q -m "g21 integration gate, with a profile"
+SHA_21Y=$(git -C "$TEST_DIR/w21int" rev-parse HEAD)
+jq -s -c 'map(select(.status != "queued")) | .[]' "$Q" > "$Q.tmp" && mv "$Q.tmp" "$Q"
+arbiter_enqueue G21Y seat-z "$SHA_21Y" >/dev/null 2>&1
+arbiter_drain >/dev/null 2>&1 || true
+expect 21e4 "$(cat "$STATE/gate-tmp/integration/env" 2>/dev/null)" "from-profile|lit-value|||true" "integration gate: the same variables pass, and the same ones are denied"
+# The supervisor's auto-drain is a separate process: it inherits none of the
+# supervisor's bindings, so the profile has to be handed to it by name.
+grep -q 'PROFILE_ENV="\$PROFILE_ENV"' "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/loop-bot-herd.sh" \
+  && assert_ok 21f "the supervisor hands PROFILE_ENV to the arbiter drain" \
+  || assert_bad 21f "the drain invocation does not pass PROFILE_ENV"
+
+export PATH="$G21_REAL_PATH"
+export CONFIG_REVIEW_LOOP="$G21_REAL_LOOP"
 
 # ── summary ────────────────────────────────────────────────────────────────
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
