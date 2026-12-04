@@ -90,3 +90,28 @@ Receipts: `make lint` → `Lint clean (48 shell files: 27 strict, 21
 warnings-bar)`; `make check` → `All suites green (21)` (test_standby.sh
 arrived with the main merge; CLAUDE.md count line refreshed);
 tests/test_ci_local.sh → 28 passed, 0 failed.
+
+## Correction (2026-12-04)
+
+The `--gnu-sim` run in criterion 2, and the demo receipt above, were true against a stub only. A
+stock `ubuntu:24.04` has no `make`, `shellcheck`, `git`, `python3` or `jq`, so a default `--gnu-sim`
+run could not start `make check` at all. It exited 127 with the runtime's
+`exec: "make": executable file not found in $PATH`: never exit 2, and never as far as `sed`. The
+receipt describes what GNU sed does with the idiom, not what this script produced. The suite could
+not show it, because its runtime stub answers `run` with no image. Audit D25 (2026-11-08) recorded
+the defect; it was never chartered.
+
+Resolved in `2cc32aa` (`ci-parity-1/gnu-sim-toolchain`). `scripts/ci-local.sh` builds the image on
+first use, ubuntu:24.04 with what CI's ubuntu leg gives the gate and the pinned shellcheck among it,
+and reuses it. A toolchain check runs ahead of `make check`. With the built image, `--strict` judges
+parity by the pin it carries. CI builds the image on its Ubuntu leg: `tests/test_ci_local.sh` with
+its opt-in real-runtime section on (`STAMPEDE_TEST_GNU_SIM=1`).
+
+Receipts, on that commit:
+
+- `scripts/ci-local.sh --gnu-sim --strict` exits 0 in 209 s: `Lint clean (70 shell files: 33
+  strict, 37 warnings-bar)` at shellcheck v0.11.0, `All suites green (35)`.
+- The Verification Step above, done for real. With `sed -i '' 's/demo/defect/'` put into a suite of
+  a scratch copy, the same two lines pass on macOS (BSD sed, rc 0), and `--gnu-sim` exits 2 with
+  `sed: can't read s/demo/defect/: No such file or directory`.
+- Both CI runners: the CI run on the pull request for that commit is the receipt.
