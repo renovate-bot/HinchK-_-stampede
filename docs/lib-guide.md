@@ -1,10 +1,12 @@
 # The `lib/` guide — what every module is for
 
-One canonical answer to "how is `lib/<module>` supposed to be used?": what each of the 33
+One canonical answer to "how is `lib/<module>` supposed to be used?": what each of the 34
 files under `lib/` is for, who consumes it, its contract (sourced vs executed, subcommands
 when it is an entry point), and its public surface. Written for any seat, contributor, or
 curious human; documents the tree **as it is** at commit `e6fc188` (2026-11-08, LIBDOC-1),
-plus `lib/tickets.py` (ELIG-1) and `lib/gate_timeout.py` (GATE-HERM-2), which landed after.
+plus what landed after: `lib/tickets.py` (ELIG-1), `lib/gate_timeout.py` (GATE-HERM-2), and
+the startup-resilience arc's additions — `lib/seating.sh` (SEATMOD-1), `worktree_salvage`
+(SALV-1), the console helpers (SEATMOD-2) and `lock_reap_stale` (HYG-1).
 
 Truth bar: every function named below greps in its cited module, every consumer list was
 re-derived from `grep` over the tree, and the coverage table matches `ls lib/*.sh lib/*.py
@@ -33,7 +35,9 @@ in that file.
 **Seating order is a rule, not a preference.** `herdr agent start` has no `--cwd`, so an
 isolated seat must be provisioned before its pane exists: `lib/worktree.sh`
 `worktree_provision` → `lib/layout_engine.sh` `split_pane` (with the worktree as cwd) →
-`lib/providers.sh` `providers_start_agent` → seat ledger entry. `bin/stampede` reaches every
+`lib/providers.sh` `providers_start_agent` → seat ledger entry. `lib/seating.sh` `seat_boot`
+walks that order once per configured seat, after one registration query decides whether the
+seat needs it or is carried forward. `bin/stampede` reaches every
 `lib/cli/stampede-<cmd>.sh` by convention dispatch — new commands land as new files, and the
 dispatcher never needs to know the list.
 
@@ -53,7 +57,7 @@ with or without `--pr`, or the time-boxed grant that `lib/cli/stampede-autopilot
 `lib/attention.py` decides what the looper looks at next and throttles alerts;
 `lib/telemetry.py` records the whole story as local JSONL (zero network).
 
-## Coverage table (33 files)
+## Coverage table (34 files)
 
 | `arbiter.sh` | core | CAS merge queue: gate, integrate, promote |
 | `attention.py` | exec | looper attention policy: blockers, throttle, next ticket |
@@ -69,7 +73,7 @@ with or without `--pr`, or the time-boxed grant that `lib/cli/stampede-autopilot
 | `cli/stampede-status.sh` | cli | `stampede status --rich` — trust dashboard |
 | `cli/stampede-version.sh` | cli | `stampede version` — version + release status |
 | `cli/stampede-worktree.sh` | cli | `stampede worktree` — audit/sweep worktrees |
-| `common.sh` | core | shared helpers: slugify, gate_exec, timeouts, evidence |
+| `common.sh` | core | shared helpers: slugify, console output, gate_exec, timeouts, evidence, lock reaping |
 | `config.sh` | core | TOML → safely-quoted environment exports |
 | `gate_timeout.py` | exec | timeout(1) for the suite gate where coreutils is absent |
 | `gh_sync.sh` | exec | tickets ↔ GitHub issues reconciliation |
@@ -77,17 +81,18 @@ with or without `--pr`, or the time-boxed grant that `lib/cli/stampede-autopilot
 | `layout_engine.sh` | core | herdr tabs and 2×2 pane layout |
 | `lifecycle.sh` | core | workspace discovery, review loop, verify, teardown |
 | `partition.sh` | core | owns: parsing, overlap checks, leases, drift |
-| `preflight.sh` | core | 9-point dependency verification before launch |
+| `preflight.sh` | core | 9-point dependency verification before launch, then startup hygiene |
 | `profile.sh` | core | target-repo detection, fail-closed profile cache |
 | `providers.sh` | core | provider kinds → binaries, chains, launches |
 | `pyenv.sh` | core | resolve a tomllib-capable python3 |
 | `quota.sh` | exec | quota probing and the dispatch gate |
 | `roles.py` | core | canonical seat-role mapping (current + legacy) |
+| `seating.sh` | core | the seat boot: one registration query decides provision, recycle or carry forward |
 | `setup.py` | exec | interactive guided config authoring |
 | `standby.sh` | core | standby orchestrator for quota failover |
 | `telemetry.py` | exec | local JSONL event log + ANSI live stream |
 | `tickets.py` | exec | one Ticket Eligibility module: record, eligible, claims |
-| `worktree.sh` | core | worktree provision/lock/prune/reconcile |
+| `worktree.sh` | core | worktree provision/lock/prune/reconcile, and the shared salvage core |
 
 ## Core orchestration & integration
 
@@ -107,7 +112,9 @@ Touch it when integration ordering, the queue's JSONL records, or the promote ga
   (default `<REPO_DIR>/.herdr-swarm/profile.env`), so it sees the same toolchain variables
   as the worker gate (GATE-HERM-2).
 - **Public functions:**
-  - `arbiter_lock` / `arbiter_unlock` — guarded lock over state mutations (stale-holder reaping included).
+  - `arbiter_lock` / `arbiter_unlock` — guarded lock over state mutations. Stale-holder
+    reaping and release both go through `lock_reap_stale` (`lib/common.sh`), by way of the
+    `_arb_reap_lock` wrapper.
   - `arbiter_enqueue` — append a `(ticket, seat, sha)` queued record; refuses a sha another ticket holds (ARB-DUP-1).
   - `arbiter_enqueue_and_drain` — enqueue then drain in one call.
   - `arbiter_queued_count` — number of queued records.
@@ -124,14 +131,20 @@ lock tracking, and prune that checkpoints tracked edits and salvages untracked f
 removal. Touch it when seat isolation or teardown safety changes.
 
 - **Consumers:** `herdr-loop-swarm.sh`, `lib/headless.sh`, `lib/lifecycle.sh` (teardown),
-  `lib/cli/stampede-headless.sh`. Tests: `test_worktree.sh`, `test_partition.sh`,
-  `test_async_gate.sh`.
+  `lib/cli/stampede-headless.sh`, `scripts/worktree-sweep.sh` (the startup sweep's salvage).
+  Tests: `test_worktree.sh`, `test_partition.sh`, `test_async_gate.sh`.
 - **Contract:** sourced; directly executable — `lib/worktree.sh provision <seat> <slug>
   [base] [dir] | prune <seat> <slug> [force] [dir] | reconcile [dir]`. Three underscore
   helpers (not surface).
 - **Public functions:**
   - `worktree_provision` — create/adopt a seat worktree on its branch; `WORKTREE_ADOPT_BRANCHES=1` adopts a stale branch.
   - `worktree_is_locked` / `worktree_is_dirty` — cheap predicates for callers deciding teardown safety.
+  - `worktree_salvage WT_PATH SEAT [REASON] [TARGET_DIR]` — the one no-work-loss core (SALV-1),
+    shared by the startup sweep and by `worktree_prune`: refuse while git-ignored files are
+    present, copy the untracked files to `.herdr-swarm/salvage/<seat>-<timestamp>/`,
+    auto-commit the complete final state (`add -A`), write `AUDIT.txt`. Prints the salvage
+    directory and the salvage commit sha. rc 1 keeps the worktree. Renaming the branch is
+    the caller's policy: the sweep renames into `salvage/`, teardown keeps the name.
   - `worktree_prune` — unlock, checkpoint (`add -u`, never `-A`), salvage untracked, remove; branch always survives.
   - `worktree_reconcile` — report and clean prunable metadata for vanished directories.
 
@@ -189,6 +202,42 @@ positioning for seats. Touch it only when pane layout changes.
   - `split_pane` — split a pane (direction, ratio, cwd).
   - `tab_by_label` — find or create a labeled tab in a workspace.
   - `check_and_relocate_geometry` — assert/repair the expected pane arrangement.
+
+### `lib/seating.sh`
+
+The seat boot (SEATMOD-1): the per-seat state machine the launcher walks for every
+configured seat (SEAT-1, design §4.C). One registration query decides a seat's state —
+carried forward, recycled and relaunched, or provisioned from nothing — and a seat still
+dead after its retries fails the boot closed, tearing down what this boot created. Touch it
+when seat recovery, the retry budget or the launch deadline changes.
+
+- **Consumers:** `herdr-loop-swarm.sh`, which sources it right before the seat loop and
+  calls `seat_boot`, `anchor_has_agent`, `recorded_pane` and `pane_present`. Tests:
+  `test_seating.sh` at the module seam; `test_console_helpers.sh` for one helper's name
+  resolving to the shared vocabulary.
+- **Contract:** sourced for its functions; not an entry point. A seat is read by indirection
+  from the `SEAT_NAME_<key>` … `SEAT_WORKTREE_<key>` exports (`lib/config.sh`), against the
+  boot bindings `PROJECT_SLUG`, `SESSION_ID`, `TRACE_DIR_PATH`, `PYTHON_BIN`, `LIB_DIR`,
+  `SCRIPT_DIR` and `WS_ID`, with `PWD` the target repo. It sets `SEAT_BOOT_PANE`,
+  `SEAT_BOOT_KIND` and `SEAT_BOOT_SPLIT`, and appends to `SEAT_LEDGER` and
+  `SEAT_PANES_THIS_BOOT` (both start empty). Two knobs, with defaults:
+  `SEAT_LAUNCH_PENDING_GRACE_MS` (30000) and `SEAT_START_RETRIES` (2).
+- **Public functions:**
+  - `seat_boot SEAT_KEY TAB_ANCHOR SEAT_IDX [PREV_PANE]` — seat one seat. rc 0 = seated or
+    carried forward (ledger line appended); rc 1 = the seated state carries no pane; the
+    fatal paths exit 1.
+  - `agent_registration_state NAME` — `present`, `absent` or `query-failed`. A failed query
+    is inconclusive evidence and never respawns anything.
+  - `pane_of_agent NAME` — the pane an agent is registered on.
+  - `agent_launch_pending NAME` — rc 0 while the registration is still `launch_pending`.
+  - `recorded_pane NAME` — this workspace's ledger pane for an agentless seat.
+  - `pane_present PANE` — rc 0 when `herdr pane list` still names the pane.
+  - `anchor_has_agent PANE` — rc 0 when an agent is registered on that pane; an anchor
+    hosting one is never recycled as an idle shell.
+  - `recycle_seat_pane NAME PANE CWD ANCHOR SEAT_IDX [PREV_PANE]` — close and re-split a
+    non-anchor pane at CWD, or reset the anchor in place; prints the pane to launch into.
+  - `abort_skipped_seat SEAT REASON [PANE] [LOGFILE]` — fail the boot: the reason and what
+    the pane is showing, a teardown of the panes this boot created (snapshot first), exit 1.
 
 ### `lib/standby.sh`
 
@@ -304,16 +353,30 @@ interpreter floors change.
 ### `lib/preflight.sh`
 
 The 9-point dependency matrix run before launch: herdr, python3, timeout(1), git, gh,
-provider runtimes, target-repo sanity. Touch it when dependencies or remedies change.
+provider runtimes, target-repo sanity. It also holds startup hygiene (HYG-1), the clearances
+the launcher applies once those checks pass. Touch it when dependencies, remedies, or what a
+boot clears change.
 
 - **Consumers:** `herdr-loop-swarm.sh`, `lib/cli/stampede-doctor.sh`,
-  `lib/cli/stampede-autopilot.sh`, `lib/cli/stampede-init.sh`. Tests: via the doctor suites.
+  `lib/cli/stampede-autopilot.sh`, `lib/cli/stampede-init.sh`. Tests: the doctor suites for
+  the checks; `test_preflight_hygiene.sh` for hygiene.
 - **Contract:** sourced for its `pf_*` primitives; directly executable —
-  `lib/preflight.sh [--quiet] [--json]`.
+  `lib/preflight.sh [--quiet] [--json]`. Three underscore helpers (not surface).
 - **Public functions:**
   - `pf_record` — record one check result (+remedy).
   - `pf_check_herdr` / `pf_check_bin` / `pf_check_python` / `pf_check_timeout` / `pf_check_gh` / `pf_check_agents` / `pf_check_git_repo` — the checks.
-  - `preflight_run` — run them all for a target dir.
+  - `preflight_run` — run them all for a target dir. Read-only: it clears nothing.
+  - `preflight_hygiene [DIR]` — startup clearance (HYG-1). An action, not a check, so only
+    the launcher calls it, right after `preflight_run` passes — `stampede doctor` diagnoses
+    a repository and must not mutate it. `DIR` is `$STATE_DIR`, else
+    `${REPO_DIR:-$PWD}/.herdr-swarm`. It reports, and never fails a boot.
+    - `pf_hygiene_lock LOCK_DIR LABEL` — break a lock whose holder pid is dead, through
+      `lock_reap_stale` (`lib/common.sh`), with the warning the point-of-use breaks print.
+      A live holder, an unreadable pid and a lock that changed hands are each left in place.
+    - `pf_hygiene_gate_tmp STATE_DIR` — `rmdir` the empty directories under `gate-tmp/`,
+      then `gate-tmp/` itself, and only while no supervisor, gate job or arbiter lock is
+      live. Nothing with content is touched, and `gate-logs/`, `session-verdicts.jsonl`,
+      `integration.jsonl`, `traces/` and `salvage/` never are.
   - `preflight_exit_code` / `preflight_report_text` / `preflight_report_json` — verdict and reports.
 
 ### `lib/common.sh`
@@ -322,15 +385,20 @@ Shared utilities everything sources: slugify, session ids, the hermetic gate exe
 its bound, timeout resolution, evidence hashing. Touch it rarely and carefully — everything
 depends on it.
 
-- **Consumers:** sourced by 15 shell entry points (`herdr-loop-swarm.sh`,
-  `loop-bot-herd.sh`, and the lib modules). Tests: `test_gate_hermetic.sh` for the gate
-  itself; `test_async_gate.sh`, `test_arbiter.sh`, `test_headless.sh`, `test_cli.sh`
-  through its consumers.
+- **Consumers:** sourced by 16 shell entry points (`herdr-loop-swarm.sh`,
+  `loop-bot-herd.sh`, `scripts/worktree-sweep.sh`, and the lib modules). Tests:
+  `test_gate_hermetic.sh` for the gate itself; `test_console_helpers.sh` for the console
+  helpers; `test_preflight_hygiene.sh` for `lock_reap_stale`; `test_async_gate.sh`,
+  `test_arbiter.sh`, `test_headless.sh`, `test_cli.sh` through its consumers.
 - **Contract:** sourced for its functions; directly executable —
   `bash lib/common.sh gate DIR TMPDIR SECONDS CMD [PROFILE]`, the gate from the command
   line with the function's argument positions. Three underscore helpers.
 - **Public functions:**
   - `slugify` — safe identifier from any string.
+  - `say` / `step` / `note` / `warn` / `good` / `bad` — the console vocabulary: plain line,
+    step bullet, dim note, warning, success, failure (`bad` writes to stderr). Each is
+    defined only when the caller has not already defined it (SEATMOD-2): a sourced file
+    replaces same-named functions, and `bad` is the failure counter in a dozen test suites.
   - `telemetry_session_id` — stable per-project session id.
   - `herdr_has_wait_output` — capability probe for herdr read flags.
   - `gate_exec DIR TMPDIR SECONDS CMD [PROFILE]` — run `sh -c CMD` in DIR under an explicit
@@ -347,6 +415,12 @@ depends on it.
     on purpose: `lib/headless.sh`, `lib/providers.sh` and `lib/preflight.sh` run
     `$TIMEOUT_BIN` themselves.
   - `evidence_host` / `evidence_sha256` — receipt material for verdict records.
+  - `lock_reap_stale LOCK_DIR [release]` — remove a pid-stamped mkdir lock when its holder
+    pid is dead, deciding that again under an exclusive `flock` on `LOCK_DIR.reap`, right
+    before the removal, so a stale observer cannot remove a new live owner (HYG-1). With
+    `release`, remove it only when the shell that calls it is the holder. An unreadable pid
+    or a holder this user cannot signal keeps the lock. Needs `$PYTHON_BIN`. Silent, and
+    exit 0 for a kept lock: callers re-inspect the lock path to learn what happened.
 
 ### `lib/gate_timeout.py`
 

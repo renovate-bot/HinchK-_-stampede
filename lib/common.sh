@@ -8,6 +8,8 @@
 #            empirically established in docs/findings/herdr-semantics.md §C)
 #   say/step/note/warn/good/bad: the console output vocabulary every entry
 #            point and lib/seating.sh speak (SEATMOD-1)
+#   lock_reap_stale: the one reaper for pid-stamped mkdir locks — re-validates
+#            the holder under an flock guard before removing (HYG-1)
 #   herdr_has_wait_output: once-per-process `pane wait-output` capability
 #            probe (HERDR-2 / ADR 0017 D5)
 #   gate_exec, resolve_gate_timeout: the hermetic, bounded suite gate
@@ -74,15 +76,73 @@ telemetry_session_id() { # STATE_DIR
 # herdr-loop-swarm.sh so lib/seating.sh can speak it too. Colors belong to
 # the caller — the boot script probes tput once before any output — so the
 # ${VAR:-} guards keep every definition expansion-safe under `set -u` even
-# when sourced before a terminal probe has run. A script that defines its
-# own versions after sourcing this file simply overrides them.
+# when sourced before a terminal probe has run.
+#
+# Each name is defined ONLY when the caller does not already have it
+# (SEATMOD-2). A sourced file replaces same-named functions, and these are
+# ordinary words: twelve test suites define their own bad() — the one that
+# counts failures — before sourcing a lib that pulls this file in. An
+# unconditional definition here replaced every one of them, and from then on
+# a failed assertion printed ✖ and the suite exited 0. A caller that defines
+# its own AFTER sourcing (loop-bot-herd.sh) still overrides as before.
+declare -F say  >/dev/null 2>&1 || say()  { printf '  %s\n' "$1"; }
+declare -F step >/dev/null 2>&1 || step() { printf '  %s•%s %s\n' "${BLUE:-}" "${RESET:-}" "$1"; }
+declare -F note >/dev/null 2>&1 || note() { printf '  %s%s%s\n' "${DIM:-}" "$1" "${RESET:-}"; }
+declare -F warn >/dev/null 2>&1 || warn() { printf '  %s⚠ %s%s\n' "${YELLOW:-}" "$1" "${RESET:-}"; }
+declare -F good >/dev/null 2>&1 || good() { printf '  %s✓ %s%s\n' "${GREEN:-}" "$1" "${RESET:-}"; }
+declare -F bad  >/dev/null 2>&1 || bad()  { printf '  %s✖ %s%s\n' "${RED:-}" "$1" "${RESET:-}" >&2; }
 
-say()   { printf '  %s\n' "$1"; }
-step()  { printf '  %s•%s %s\n' "${BLUE:-}" "${RESET:-}" "$1"; }
-note()  { printf '  %s%s%s\n' "${DIM:-}" "$1" "${RESET:-}"; }
-warn()  { printf '  %s⚠ %s%s\n' "${YELLOW:-}" "$1" "${RESET:-}"; }
-good()  { printf '  %s✓ %s%s\n' "${GREEN:-}" "$1" "${RESET:-}"; }
-bad()   { printf '  %s✖ %s%s\n' "${RED:-}" "$1" "${RESET:-}" >&2; }
+# ── mkdir-lock reclamation (HYG-1; body was lib/arbiter.sh _arb_reap_lock) ─
+# lock_reap_stale LOCK_DIR [release] — remove a pid-stamped mkdir-lock
+# directory, or leave it. The lock protocols (arbiter_lock in lib/arbiter.sh,
+# _wt_lock in lib/worktree.sh) are mkdir create-or-fail with the holder's pid
+# inside; the holder's death is what makes a lock stale.
+#
+#   reap     (default)  remove when the holder pid is dead
+#   release             remove only when the caller is the holder (unlock)
+#
+# The caller decides a lock LOOKS stale; that decision is made again here,
+# under an exclusive flock on <lock>.reap, right before the removal. A stale
+# observer acting on an earlier read would otherwise delete a lock a new live
+# owner has just taken — two holders and no lock. Reapers serialize on that
+# guard, and the OS releases it if a reaper crashes. A pid that cannot be read
+# is never a reason to remove, and neither is a holder this user cannot signal
+# (PermissionError): both mean "not proven dead", and the lock stays.
+#
+# Needs $PYTHON_BIN (resolve_python, lib/pyenv.sh). Silent on purpose, and
+# always exit 0 on a kept lock: callers capture stdout and re-inspect the lock
+# path to learn what happened.
+lock_reap_stale() { # LOCK_DIR [release]
+  "$PYTHON_BIN" - "$1" "${2:-reap}" <<'PY'
+import fcntl
+import os
+from pathlib import Path
+import shutil
+import sys
+
+lock = Path(sys.argv[1])
+with Path(str(lock) + ".reap").open("a") as guard:
+    fcntl.flock(guard, fcntl.LOCK_EX)
+    try:
+        owner = int((lock / "pid").read_text().strip())
+    except (FileNotFoundError, ValueError):
+        sys.exit(0)
+    if owner <= 0:
+        sys.exit(0)
+    if sys.argv[2] == "release":
+        remove = owner == os.getppid()
+    else:
+        try:
+            os.kill(owner, 0)
+            remove = False
+        except ProcessLookupError:
+            remove = True
+        except PermissionError:
+            remove = False
+    if remove:
+        shutil.rmtree(lock)
+PY
+}
 
 # ── herdr pane wait-output capability (HERDR-2 / ADR 0017 D5) ───────────────
 # Single-target output waits should block on `herdr pane wait-output` instead

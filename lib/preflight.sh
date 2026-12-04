@@ -22,6 +22,10 @@
 #   preflight_report_text    # human output
 #   preflight_report_json    # JSON output
 #   preflight_exit_code      # 0 if no errors, 1 otherwise
+#   preflight_hygiene [DIR]  # startup clearance (HYG-1): breaks locks whose
+#                            # holder is dead, removes empty gate scratch.
+#                            # An action, not a check — the boot applies it
+#                            # after preflight_run; diagnosis never calls it.
 #
 # Exit: 0 when all required checks pass; 1 with remediation hints otherwise.
 
@@ -188,6 +192,161 @@ preflight_run() {
 
 preflight_exit_code() {
   [[ "$PF_COUNT_ERR" -eq 0 ]]
+}
+
+# ── Startup hygiene (HYG-1; design §4.D.1–D.2, spec §6 amendments 5 and 8) ─
+# preflight_hygiene [STATE_DIR] — every boot starts from a clean transient
+# state. Two clearances, each fail-closed:
+#
+#   locks     provision.lock and arbiter.lock are broken when their holder
+#             pid is dead. A live holder stays; so does an unreadable pid
+#             (the lock may be mid-acquire) and a lock that changed hands
+#             between the look and the removal.
+#   gate-tmp  the suite gates' scratch space (.herdr-swarm/gate-tmp/). A gate
+#             creates its directory BEFORE the suite runs, so an empty
+#             directory is not evidence that nobody is using it: an
+#             empty-only rmdir could take a live gate's TMPDIR away and turn
+#             a suite nobody measured RED. The pass therefore runs only while
+#             the swarm is provably quiet — no live supervisor, gate job or
+#             arbiter drain — and then removes only what rmdir accepts.
+#
+# Never touched: gate-logs/, session-verdicts.jsonl, integration.jsonl,
+# traces/ and salvage/ — the audit record (design §4.D.2). The stale
+# startup-flag item of the design's first draft is already rebound by every
+# boot (amendment 8) and is not hygiene's to clear.
+#
+# An action, not a check, so it is no part of preflight_run: `stampede doctor`
+# and the standalone CLI diagnose a repo and must not mutate it. The boot
+# applies this right after the checks pass. Best-effort throughout: it
+# reports, and never fails a boot.
+
+# _pf_pid_alive PID — 0 when PID is a live process. Anything but a positive
+# integer is not a pid, and is never alive.
+_pf_pid_alive() { # PID
+  [[ "$1" =~ ^[1-9][0-9]*$ ]] && kill -0 "$1" 2>/dev/null
+}
+
+# _pf_lock_holder LOCK_DIR — the holder pid; rc 1 when the lock is absent or
+# its pid cannot be read. The lock protocols read that case as "not proven
+# stale" (arbiter_lock's own loop does), and so does hygiene.
+_pf_lock_holder() { # LOCK_DIR
+  [[ -d "$1" && -f "$1/pid" ]] || return 1
+  local pid
+  pid=$(head -n 1 "$1/pid" 2>/dev/null || true)
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  printf '%s\n' "$pid"
+}
+
+# pf_hygiene_lock LOCK_DIR LABEL — break LOCK_DIR when its holder is dead.
+# The look and the warning are the ones the point-of-use breaks print
+# (lib/worktree.sh _wt_lock, loop-bot-herd.sh arbiter_auto_drain); the
+# removal is lock_reap_stale's (lib/common.sh), which reads the holder again
+# under the reap guard. That second read is the whole point: a process
+# provisioning right now (a headless spawn, a sibling boot) can break the
+# same stale lock and take a fresh one between hygiene's look and its
+# removal, and an rm -rf would take that live lock away.
+pf_hygiene_lock() { # LOCK_DIR LABEL
+  local lk="$1" label="$2" pid=""
+  [[ -d "$lk" ]] || return 0
+  if ! pid=$(_pf_lock_holder "$lk"); then
+    warn "${label} has no readable holder pid — not proven stale, left in place (nothing running? rm -r ${lk})"
+    return 0
+  fi
+  if _pf_pid_alive "$pid"; then
+    note "${label} is held by live pid ${pid} — left alone"
+    return 0
+  fi
+  warn "${label} is held by dead pid ${pid} — breaking the stale lock"
+  if ! lock_reap_stale "$lk"; then
+    warn "${label} could not be reclaimed — left in place"
+    return 0
+  fi
+  if [[ -d "$lk" ]]; then
+    note "${label} still has a live holder on the re-check — left in place"
+  fi
+}
+
+# _pf_swarm_quiet STATE_DIR — rc 0 when nothing live can be using gate-tmp;
+# otherwise prints what is live and returns 1. A signal that cannot be read
+# counts as live: it cannot prove a gate is dead. The three signals are the
+# only things that run gates — the supervisor (loop-bot-herd.sh cmd_watch
+# writes supervisor.pid before its first pass), the gate jobs it spawns
+# (gates/<seat>-<sha7>.job, pid inside, .rc when finished) and the arbiter
+# drain, which holds arbiter.lock around the integration gate.
+_pf_swarm_quiet() { # STATE_DIR
+  local st="$1" pid="" job="" jrc=""
+  if [[ -e "$st/supervisor.pid" ]]; then
+    pid=$(head -n 1 "$st/supervisor.pid" 2>/dev/null || true)
+    if ! [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+      printf 'the supervisor pid file is unreadable (a supervisor may be starting)\n'
+      return 1
+    fi
+    if _pf_pid_alive "$pid"; then
+      printf 'the supervisor (pid %s) is live\n' "$pid"
+      return 1
+    fi
+  fi
+  for job in "$st"/gates/*.job; do
+    [[ -e "$job" ]] || continue
+    jrc="${job%.job}.rc"
+    [[ -f "$jrc" ]] && continue
+    pid=$(jq -r '.pid // empty' "$job" 2>/dev/null || true)
+    if [[ -z "$pid" ]] || _pf_pid_alive "$pid"; then
+      printf 'gate job %s is unfinished (pid %s)\n' "$(basename "$job" .job)" "${pid:-unknown}"
+      return 1
+    fi
+  done
+  if [[ -d "$st/arbiter.lock" ]]; then
+    pid=$(_pf_lock_holder "$st/arbiter.lock") || pid=""
+    if [[ -z "$pid" ]] || _pf_pid_alive "$pid"; then
+      printf 'the arbiter lock is held (pid %s)\n' "${pid:-unknown}"
+      return 1
+    fi
+  fi
+  return 0
+}
+
+# pf_hygiene_gate_tmp STATE_DIR — remove the empty directories under
+# gate-tmp/, then gate-tmp/ itself once nothing is left under it. rmdir is
+# the whole safety argument: it refuses a non-empty directory, a file and a
+# symlink, so nothing with content is ever recursed into. Every gate creates
+# its own directory back before it runs.
+pf_hygiene_gate_tmp() { # STATE_DIR
+  local gt="$1/gate-tmp" entry="" why="" removed=0 kept=0 noun="directories"
+  [[ -d "$gt" ]] || return 0
+  if ! why=$(_pf_swarm_quiet "$1"); then
+    note "gate scratch left in place — ${why}"
+    return 0
+  fi
+  for entry in "$gt"/*; do
+    [[ -d "$entry" && ! -L "$entry" ]] || continue
+    if rmdir "$entry" 2>/dev/null; then
+      removed=$((removed + 1))
+    else
+      kept=$((kept + 1))
+    fi
+  done
+  rmdir "$gt" 2>/dev/null || true
+  (( removed )) || return 0
+  [[ "$removed" == 1 ]] && noun="directory"
+  note "Removed ${removed} empty gate-tmp ${noun}, kept ${kept} that still hold files"
+}
+
+preflight_hygiene() { # [STATE_DIR] — $STATE_DIR, else ${REPO_DIR:-$PWD}/.herdr-swarm
+  local st="${1:-${STATE_DIR:-${REPO_DIR:-$PWD}/.herdr-swarm}}"
+  [[ -d "$st" ]] || return 0
+  # The reaper needs the interpreter the checks resolve. Without one no lock
+  # is proven stale, so none is touched (the point-of-use breaks still are).
+  if [[ -z "${PYTHON_BIN:-}" ]]; then
+    resolve_python >/dev/null 2>&1 || true
+  fi
+  if [[ -n "${PYTHON_BIN:-}" ]]; then
+    pf_hygiene_lock "$st/provision.lock" "provision.lock"
+    pf_hygiene_lock "$st/arbiter.lock" "arbiter.lock"
+  else
+    warn "No Python interpreter, so no lock can be proven stale — provision.lock and arbiter.lock left in place"
+  fi
+  pf_hygiene_gate_tmp "$st"
 }
 
 # ── Reporting ──────────────────────────────────────────────────────────────
