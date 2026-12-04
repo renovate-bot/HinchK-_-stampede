@@ -145,12 +145,14 @@ GATE-HERM-2 PR #189). §1–§5 stand as proposed except where amended here;
    repo (w1Q/w1S); a booting swarm must never prune its live sibling on a
    transient query failure.
 2. **Uncommitted tracked changes are preserved by auto-commit** (extends §4.B).
-   Before force-removing an abandoned worktree: `git add -A && git commit` on
-   the stale branch, then rename to `salvage/${PROJECT_SLUG}/<seat>-<ts>`.
+   Before force-removing an abandoned worktree: `git add -A`, then commit
+   only if the tree is dirty — `git commit` on a clean tree exits 1 and must
+   not stop the chain — then rename to `salvage/${PROJECT_SLUG}/<seat>-<ts>`.
    The salvage branch is the complete final state of the worktree; the
-   existing untracked `cp -R` into `.herdr-swarm/salvage/` stays. This closes
-   the gap between B's commit preservation and the sweep's untracked-only
-   salvage, which left tracked modifications unnamed before
+   existing untracked `cp -R` into `.herdr-swarm/salvage/` stays as a
+   deliberate second copy of the non-ignored files, not the primary record.
+   This closes the gap between B's commit preservation and the sweep's
+   untracked-only salvage, which left tracked modifications unnamed before
    `git worktree remove --force`.
 3. **Hung detection is deadline-based** (binds §4.C.1). "The process has
    ceased activity" is not a probe. Hung = the seat's launch deadline expired
@@ -168,6 +170,13 @@ GATE-HERM-2 PR #189). §1–§5 stand as proposed except where amended here;
 7. **Documentation (§4.E)** rides with each code ticket per repo convention,
    plus one narrative ticket for the user-guide section once the behavior
    exists.
+8. **The stale startup-flag item of §4.D.1 is already shipped** and drops out
+   of HYG-1 (review finding, 2026-12-04): `herdr-loop-swarm.sh:417-429` binds
+   `seat-only` and `intake-hold` per mode at the start of every
+   bounded-looper boot, and the only runtime readers are the supervisor's
+   intake gate (`loop-bot-herd.sh:1145-1146`), which starts after that block.
+   A stale flag cannot outlive the next boot able to observe it. HYG-1 covers
+   locks and `gate-tmp` only.
 
 ### Implementation cut
 
@@ -175,7 +184,7 @@ GATE-HERM-2 PR #189). §1–§5 stand as proposed except where amended here;
 |---|---|---|
 | SWEEP-1 | A + B | `scripts/worktree-sweep.sh`, `herdr-loop-swarm.sh`, `tests/test_worktree_sweep.sh` |
 | SEAT-1 | C | `herdr-loop-swarm.sh`, `lib/lifecycle.sh` |
-| HYG-1 | D1–D2 | `lib/preflight.sh` |
+| HYG-1 | D1 (locks, gate-tmp) + D2 | `lib/preflight.sh` |
 | DOC-1 | E | `docs/user-guide.md` |
 
 SEAT-1 follows SWEEP-1 (its provisioning retry calls the reconciliation);

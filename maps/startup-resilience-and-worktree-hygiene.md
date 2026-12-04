@@ -8,7 +8,7 @@ Goal: `stampede up` is self-healing. Pre-flight worktree reconciliation with fai
 |---|---|---|
 | [SWEEP-1](tickets/sweep-1-startup-worktree-reconciliation.md) | §4.A+§4.B, amendments 1–2: swarm-scoped auto-sweep, fail-closed liveness, auto-commit salvage | backlog |
 | [SEAT-1](tickets/seat-1-self-healing-seating.md) | §4.C, amendments 3–4: self-healing seating, all four abort sites retryable | backlog |
-| [HYG-1](tickets/hyg-1-startup-hygiene.md) | §4.D.1–2, amendment 5: startup lock/flag/gate-tmp hygiene | backlog |
+| [HYG-1](tickets/hyg-1-startup-hygiene.md) | §4.D.1–2 minus flags (amendments 5, 8): startup lock/gate-tmp hygiene | backlog |
 | [DOC-1](tickets/doc-1-startup-self-healing-user-docs.md) | §4.E: user-guide self-healing section | backlog |
 
 Order: SWEEP-1 first; SEAT-1 is blocked by it (its provisioning retry calls the reconciliation). HYG-1 is independent. DOC-1 is blocked by all three and lands last, documenting shipped behavior. The advancement-repo hygiene item is cross-repo follow-up recorded in spec §6.6 — no stampede ticket.
