@@ -219,6 +219,15 @@ if ! preflight_exit_code; then
   exit 1
 fi
 
+# HYG-1 (design §4.D, spec §6 amendments 5 and 8): every boot starts from a
+# clean transient state. Locks whose holder is dead are broken and empty gate
+# scratch directories removed, before any seat or gate can meet them; the
+# audit record is never touched. Applied here rather than folded into
+# preflight_run because this is an action — `stampede doctor` runs the same
+# checks as a diagnosis and must not mutate the repo it is pointed at.
+# Best-effort: it reports, and never fails a boot.
+preflight_hygiene "${PWD}/.herdr-swarm"
+
 # ──────────────────────────────────────────────────────────────────────────
 # Project Profile (fail-closed; see lib/profile.sh)
 # ──────────────────────────────────────────────────────────────────────────
