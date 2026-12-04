@@ -74,15 +74,21 @@ telemetry_session_id() { # STATE_DIR
 # herdr-loop-swarm.sh so lib/seating.sh can speak it too. Colors belong to
 # the caller — the boot script probes tput once before any output — so the
 # ${VAR:-} guards keep every definition expansion-safe under `set -u` even
-# when sourced before a terminal probe has run. A script that defines its
-# own versions after sourcing this file simply overrides them.
-
-say()   { printf '  %s\n' "$1"; }
-step()  { printf '  %s•%s %s\n' "${BLUE:-}" "${RESET:-}" "$1"; }
-note()  { printf '  %s%s%s\n' "${DIM:-}" "$1" "${RESET:-}"; }
-warn()  { printf '  %s⚠ %s%s\n' "${YELLOW:-}" "$1" "${RESET:-}"; }
-good()  { printf '  %s✓ %s%s\n' "${GREEN:-}" "$1" "${RESET:-}"; }
-bad()   { printf '  %s✖ %s%s\n' "${RED:-}" "$1" "${RESET:-}" >&2; }
+# when sourced before a terminal probe has run.
+#
+# Each name is defined ONLY when the caller does not already have it
+# (SEATMOD-2). A sourced file replaces same-named functions, and these are
+# ordinary words: twelve test suites define their own bad() — the one that
+# counts failures — before sourcing a lib that pulls this file in. An
+# unconditional definition here replaced every one of them, and from then on
+# a failed assertion printed ✖ and the suite exited 0. A caller that defines
+# its own AFTER sourcing (loop-bot-herd.sh) still overrides as before.
+declare -F say  >/dev/null 2>&1 || say()  { printf '  %s\n' "$1"; }
+declare -F step >/dev/null 2>&1 || step() { printf '  %s•%s %s\n' "${BLUE:-}" "${RESET:-}" "$1"; }
+declare -F note >/dev/null 2>&1 || note() { printf '  %s%s%s\n' "${DIM:-}" "$1" "${RESET:-}"; }
+declare -F warn >/dev/null 2>&1 || warn() { printf '  %s⚠ %s%s\n' "${YELLOW:-}" "$1" "${RESET:-}"; }
+declare -F good >/dev/null 2>&1 || good() { printf '  %s✓ %s%s\n' "${GREEN:-}" "$1" "${RESET:-}"; }
+declare -F bad  >/dev/null 2>&1 || bad()  { printf '  %s✖ %s%s\n' "${RED:-}" "$1" "${RESET:-}" >&2; }
 
 # ── herdr pane wait-output capability (HERDR-2 / ADR 0017 D5) ───────────────
 # Single-target output waits should block on `herdr pane wait-output` instead
