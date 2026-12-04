@@ -3,10 +3,12 @@
 # Prototype for Ticket: P3-2 (per docs/audits/2026-09-19-p3-2-task-partition-check-spec.md)
 #
 # Pure core (no git/herdr needed): owns_normalize, owns_parse_line,
-# owns_parse_ticket, owns_overlaps — the functions where bugs would live.
-# Stateful: partition_check, lease_acquire/release/list/reconcile
-# (mkdir-locked, atomic, bash 3.2 / macOS safe), partition_drift_check,
-# partition_suggest.
+# owns_overlaps — the functions where bugs would live. Stateful:
+# partition_check, lease_acquire/release/list/reconcile (mkdir-locked,
+# atomic, bash 3.2 / macOS safe), partition_drift_check, partition_suggest.
+# Ticket READING is not done here (ELIG-1, ADR 0020): statuses, claims,
+# blockers and id→file lookup belong to lib/tickets.py; this file keeps the
+# overlap maths and the leases.
 #
 # owns grammar: ONE comma-separated line of repo-relative entries:
 #   file            lib/partition.sh
@@ -17,6 +19,16 @@
 # (serialized execution — "owns everything", never "owns nothing").
 
 set -euo pipefail
+
+# shellcheck disable=SC1091  # tomllib-capable interpreter (DOG-1), the
+# lib/config.sh precedent — the eligibility module needs it.
+source "$(dirname "${BASH_SOURCE[0]}")/pyenv.sh"
+resolve_python >/dev/null
+# Snapshot at source time: suites (test_manual_arbiter) legitimately replace
+# PYTHON_BIN with call-counting spies AFTER sourcing — the module's output
+# is load-bearing here, so it must never ride the stub seam.
+_TICKETS_BIN="$PYTHON_BIN"
+_TICKETS_PY="$(dirname "${BASH_SOURCE[0]}")/tickets.py"
 
 # ── normalization ───────────────────────────────────────────────────────────
 # Normalize one entry: trim, strip leading ./, collapse //, casefold.
@@ -63,35 +75,6 @@ owns_parse_line() { # STRING -> rc 0 ok, 1 malformed/rejected
     owns_normalize "$entry" || rc=1
   done
   return "$rc"
-}
-
-# Parse `owns:` from a ticket file's frontmatter.
-# rc 0 = ok (entries on stdout); 1 = malformed; 2 = absent (fallback path)
-owns_parse_ticket() { # TICKET_FILE
-  local f="$1" line="" in_fm=0 saw_owns=0 raw=""
-  [[ -f "$f" ]] || { printf 'owns: ticket file not found: %s\n' "$f" >&2; return 1; }
-  while IFS= read -r line; do
-    if [[ "$line" == "---" ]]; then
-      if (( in_fm )); then break; else in_fm=1; continue; fi
-    fi
-    (( in_fm )) || continue
-    if [[ "$line" == owns:* ]]; then
-      saw_owns=1
-      raw="${line#owns:}"
-      raw="${raw#"${raw%%[![:space:]]*}"}"
-      continue
-    fi
-    # §0.1: a YAML block list under owns: parses as empty via line-by-line
-    # frontmatter readers — reject it loudly.
-    if (( saw_owns )) && [[ "${line#"${line%%[![:space:]]*}"}" == -* ]]; then
-      printf 'owns: YAML block list rejected — use a comma-separated single line (owns: a.sh, b.sh)\n' >&2
-      return 1
-    fi
-  done < "$f"
-  if (( ! saw_owns )); then
-    return 2
-  fi
-  owns_parse_line "$raw"
 }
 
 # ── overlap semantics (deliberately over-approximate) ──────────────────────
@@ -180,61 +163,32 @@ owns_overlaps() { # SET_A SET_B [REPO_DIR]
 }
 
 # ── active set (tickets that may have a worker touching files now) ─────────
-# Resolved tickets fail OPEN when the gitignored integration evidence file is
-# absent (a fresh clone has none — missing evidence is not activity, DOG-11);
-# evidence that EXISTS and does not name the ticket keeps it active.
-# _partition_ticket_active ID STATUS INTEG_FILE -> 0 = active
-_partition_ticket_active() {
-  local id="$1" status="$2" integ="$3"
-  case "$status" in
-    in_progress) return 0 ;;
-    # PART-1: superseded = never executed, never will be (dropped by an
-    # explicit decision) — it holds no ownership claim, unlike resolved
-    # tickets whose integration evidence may still testify. Same class as
-    # backlog|ready: inactive, unconditionally.
-    backlog|ready|superseded) return 1 ;;
-    resolved|done|closed)
-      # No evidence file → it cannot testify against the ticket → inactive.
-      if [[ ! -f "$integ" ]]; then
-        return 1
-      fi
-      # Evidence present: inactive only when it records this ticket
-      # integrated (or since promoted).
-      if jq -e -s --arg t "$id" 'any(.[]; (.ticket|tostring) == $t and (.status == "integrated" or .status == "promoted"))' "$integ" >/dev/null 2>&1; then
-        return 1
-      fi
-      return 0
-      ;;
-    *) return 0 ;;   # unknown/unparseable → active (fail-closed)
-  esac
-}
-
-# ── shared: active-ticket ownership scan (PART-2) ──────────────────────────
-# The exact rule `check` enforces against ticket FILES, factored so
-# lease_acquire enforces it too — no narrower command may launder a BLOCKED
-# verdict into a lease. Prints the BLOCKED lines, rc 1 when any conflict.
-_partition_active_conflicts() { # OWNS_SET EXCLUSIVE(0|1) REPO [INTEG_FILE] [SKIP_ID]
-  local owns="$1" exclusive="$2" repo="$3" integ="${4:-$3/.herdr-swarm/integration.jsonl}" skip="${5:-}"
-  local tf tid tstatus thas_owns towns blocked=0
-  for tf in "$repo"/maps/tickets/*.md; do
-    [[ -f "$tf" ]] || continue
-    tid=$(sed -nE 's/^id:[[:space:]]*(.+)$/\1/p' "$tf" | head -n1 | tr -d '"')
-    tstatus=$(sed -nE 's/^status:[[:space:]]*(.+)$/\1/p' "$tf" | head -n1 | tr -d '"')
-    [[ -n "$tid" && -n "$tstatus" ]] || continue
+# ELIG-1 (ADR 0020): which tickets hold their `owns:` paths is
+# lib/tickets.py's answer (claims) — claimed and unknown/missing-status
+# tickets fail closed; a terminal ticket claims only while the arbiter
+# ledger shows its work queued but not integrated/promoted; intake (incl.
+# queued) and parked tickets hold nothing. This file does the overlap maths
+# against that answer and nothing else.
+# _partition_active_conflicts OWNS_SET EXCLUSIVE(0|1) REPO [SKIP_ID]
+# Prints the BLOCKED lines; rc 1 when any conflict (the exact rule `check`
+# enforces, factored so lease_acquire cannot launder a BLOCKED verdict).
+_partition_active_conflicts() { # OWNS_SET EXCLUSIVE(0|1) REPO [SKIP_ID]
+  local owns="$1" exclusive="$2" repo="$3" skip="${4:-}"
+  local tid tstatus towns_raw towns blocked=0
+  while IFS=$'\t' read -r tid tstatus towns_raw; do
+    [[ -n "$tid" ]] || continue
     # SKIP_ID: lease_acquire excludes the ticket being acquired — leasing
     # your OWN in-progress ticket is the normal dispatch flow, never a
     # self-conflict (check never needs this: candidates are not active).
     [[ -n "$skip" && "$tid" == "$skip" ]] && continue
-    thas_owns=$(grep -c '^owns:' "$tf" 2>/dev/null || true)
-    _partition_ticket_active "$tid" "$tstatus" "$integ" || continue
     towns=""
-    [[ "$thas_owns" -gt 0 ]] && towns=$(owns_parse_ticket "$tf" 2>/dev/null || true)
+    [[ -n "$towns_raw" ]] && towns=$(owns_parse_line "$towns_raw" 2>/dev/null || true)
     if (( exclusive )) || { [[ -n "$owns" && -n "$towns" ]] && owns_overlaps "$owns" "$towns" "$repo" >/dev/null; }; then
-      printf 'BLOCKED by active ticket %s (status=%s)\n' "$tid" "$tstatus" >&2
+      printf 'BLOCKED by active ticket %s (status=%s)\n' "$tid" "${tstatus:-<none>}" >&2
       [[ -n "$owns" && -n "$towns" ]] && owns_overlaps "$owns" "$towns" "$repo" | sed 's/^/  /' >&2
       blocked=1
     fi
-  done
+  done < <("$_TICKETS_BIN" "$_TICKETS_PY" claims --repo "$repo" 2>/dev/null)
   (( blocked )) && return 1
   return 0
 }
@@ -246,19 +200,25 @@ _partition_active_conflicts() { # OWNS_SET EXCLUSIVE(0|1) REPO [INTEG_FILE] [SKI
 partition_check() { # CANDIDATE_TICKET_FILE [REPO_DIR]
   local cand="$1" repo="${2:-$PWD}"
   local state="${repo}/.herdr-swarm"
-  local integ="${state}/integration.jsonl"
-  # DOG-11: warn once when the gitignored evidence file is absent, so a
-  # genuinely wiped state dir stays visible rather than silently forgiven.
-  if [[ ! -f "$integ" ]]; then
-    printf 'partition: WARNING integration evidence absent (%s) — resolved tickets assumed inactive\n' "$integ" >&2
+  local rec owns=""
+  # Candidate owns: the module parses the frontmatter (ELIG-1), this file
+  # keeps the normalization/validation. Malformed (block list, empty) never
+  # dispatches; absent owns → exclusive serialized fallback.
+  if ! rec=$("$_TICKETS_BIN" "$_TICKETS_PY" record "$cand" --repo "$repo" 2>/dev/null); then
+    printf 'partition: candidate ticket not found: %s\n' "$cand" >&2
+    return 1
   fi
-  local owns="" owns_rc=0
-  owns=$(owns_parse_ticket "$cand") || owns_rc=$?
-  if [[ "$owns_rc" == 1 ]]; then
-    return 1   # malformed candidate never dispatches
+  if [[ "$(jq -r '.owns_malformed' <<<"$rec")" == "true" ]]; then
+    printf 'owns: YAML block list rejected — use a comma-separated single line (owns: a.sh, b.sh)\n' >&2
+    return 1
   fi
+  local owns_raw has_owns
+  has_owns=$(jq -r 'if .owns_raw == null then "no" else "yes" end' <<<"$rec")
+  owns_raw=$(jq -r '.owns_raw // ""' <<<"$rec")
   local exclusive=0
-  if [[ "$owns_rc" == 2 ]]; then
+  if [[ "$has_owns" == "yes" ]]; then
+    owns=$(owns_parse_line "$owns_raw") || return 1
+  else
     exclusive=1
     owns=""
   fi
@@ -280,8 +240,8 @@ partition_check() { # CANDIDATE_TICKET_FILE [REPO_DIR]
     done < <(jq -r '.leases[]? | "\(.ticket)\t\(.exclusive)\t\((.owns // []) | join(","))"' "$state/leases.json" 2>/dev/null)
   fi
 
-  # active ticket files — the shared rule (PART-2 factored it out)
-  if ! _partition_active_conflicts "$owns" "$exclusive" "$repo" "$integ"; then
+  # active ticket claims — the shared rule (PART-2 factored it out)
+  if ! _partition_active_conflicts "$owns" "$exclusive" "$repo"; then
     blocked=1
   fi
 
@@ -313,43 +273,39 @@ _lease_write() { # STATE_DIR JQ_FILTER_TEXT (already evaluated JSON on stdin)
   cat > "$1/leases.json.tmp" && mv "$1/leases.json.tmp" "$1/leases.json"
 }
 
-# Resolve a ticket id to its file. The id is NOT the filename in this repo —
-# maps/tickets/ci-workflow.md carries `id: DOG-3` — so a path built from the id
-# works only where the two happen to coincide, and on a case-sensitive
-# filesystem it stops working even then: `lease_acquire T-SER` looked up
-# T-SER.md for a file written as t-ser.md, which ext4 refuses and APFS resolves.
-# Exact filename first (cheap, preserves the previous behaviour), then a
-# frontmatter `id:` scan using the same idiom as partition_check above.
+# Resolve a ticket id to its file via the eligibility module (ELIG-1): the
+# frontmatter `id:` scan is canonical, the filename a fallback for files
+# that declare none — the id is NOT the filename in this repo
+# (maps/tickets/ci-workflow.md carries `id: DOG-3`). Kept as a shim because
+# loop-bot-herd.sh still calls it; ELIG-2 migrates those callers.
 _partition_ticket_file() { # TICKET REPO — prints the path; rc 1 when unresolved
-  local ticket="$1" repo="$2" tf tid
-  if [[ -f "$repo/.herdr-swarm/tickets/${ticket}.md" ]]; then
-    printf '%s\n' "$repo/.herdr-swarm/tickets/${ticket}.md"
-    return 0
+  local out
+  if ! out=$("$_TICKETS_BIN" "$_TICKETS_PY" record "$1" --repo "$2" 2>/dev/null); then
+    return 1
   fi
-  if [[ -f "$repo/maps/tickets/${ticket}.md" ]]; then
-    printf '%s\n' "$repo/maps/tickets/${ticket}.md"
-    return 0
-  fi
-  for tf in "$repo"/maps/tickets/*.md; do
-    [[ -f "$tf" ]] || continue
-    tid=$(sed -nE 's/^id:[[:space:]]*(.+)$/\1/p' "$tf" | head -n1 | tr -d '"')
-    [[ "$tid" == "$ticket" ]] || continue
-    printf '%s\n' "$tf"
-    return 0
-  done
-  return 1
+  jq -r '.file' <<<"$out"
 }
 
-# Prints each blocked_by/depends_on id not yet resolved; rc 0 when any is open.
-# A blocker with no ticket file counts as open: dispatching ahead of an
-# unknown prerequisite is the out-of-order failure this exists to stop.
+# Prints each blocked_by/depends_on id not yet terminal; rc 0 when any is
+# open. Thin shim over lib/tickets.py record (ELIG-1); loop-bot-herd.sh is
+# the last caller and ELIG-2 removes it. A blocker with no ticket file
+# counts as open: dispatching ahead of an unknown prerequisite is the
+# out-of-order failure this exists to stop.
 ticket_blockers_open() { # TICKET_FILE REPO
-  local id tf st open=1
-  for id in $(sed -nE 's/^(blocked_by|depends_on):[[:space:]]*//p' "$1" | tr -d '[]"' | tr ',' ' '); do
-    st=""
-    tf=$(_partition_ticket_file "$id" "$2") && st=$(sed -nE 's/^status:[[:space:]]*//p' "$tf" | head -n1 | tr -d '[:space:]"')
-    case "$st" in resolved|done|closed|superseded) ;; *) printf '%s\n' "$id"; open=0 ;; esac
-  done
+  local rec ids id brec open=1
+  rec=$("$_TICKETS_BIN" "$_TICKETS_PY" record "$1" --repo "$2" 2>/dev/null) || return 1
+  ids=$(jq -r '.blocked_by[]?' <<<"$rec")
+  [[ -z "$ids" ]] && return 1
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    brec=""
+    brec=$("$_TICKETS_BIN" "$_TICKETS_PY" record "$id" --repo "$2" 2>/dev/null) || true
+    if [[ -n "$brec" ]] && [[ "$(jq -r '.category' <<<"$brec")" == "terminal" ]]; then
+      continue
+    fi
+    printf '%s\n' "$id"
+    open=0
+  done <<<"$ids"
   return "$open"
 }
 
@@ -360,26 +316,34 @@ lease_acquire() {
   local ticket="$1" seat="${2:-unknown}" branch="${3:-}" owns_arg="${4:--}"
   local repo="${REPO_DIR:-$PWD}"
   local state="${STATE_DIR:-$repo/.herdr-swarm}"
-  local owns="" owns_rc=0 exclusive=0
+  local owns="" exclusive=0
+  local rec owns_raw has_owns="yes"
   if [[ "$owns_arg" == "-" ]]; then
-    local tfile
-    if ! tfile=$(_partition_ticket_file "$ticket" "$repo"); then
+    rec=""
+    if ! rec=$("$_TICKETS_BIN" "$_TICKETS_PY" record "$ticket" --repo "$repo" 2>/dev/null); then
       printf 'partition: no ticket file for %s under %s/maps/tickets (tried %s.md and an id: scan)\n' \
         "$ticket" "$repo" "$ticket" >&2
       return 1
     fi
-    owns=$(owns_parse_ticket "$tfile" 2>/dev/null) || owns_rc=$?
-    [[ "$owns_rc" == 1 ]] && return 1
+    if [[ "$(jq -r '.owns_malformed' <<<"$rec")" == "true" ]]; then
+      printf 'owns: YAML block list rejected — use a comma-separated single line (owns: a.sh, b.sh)\n' >&2
+      return 1
+    fi
+    has_owns=$(jq -r 'if .owns_raw == null then "no" else "yes" end' <<<"$rec")
+    owns_raw=$(jq -r '.owns_raw // ""' <<<"$rec")
+    if [[ "$has_owns" == "yes" ]]; then
+      owns=$(owns_parse_line "$owns_raw") || return 1
+    fi
   else
     owns=$(owns_parse_line "$owns_arg") || return 1
   fi
-  (( owns_rc == 2 )) && exclusive=1 && owns=""
+  [[ -z "$owns" && "$has_owns" == "no" ]] && exclusive=1
 
   # PART-2: `check`'s active-ticket rule enforced HERE too, before any state
   # mutation — a ticket BLOCKED by an active ownership claim must not be
   # leasable via this narrower command. check's verdict is authoritative;
   # nothing may route around it.
-  if ! _partition_active_conflicts "$owns" "$exclusive" "$repo" "" "$ticket"; then
+  if ! _partition_active_conflicts "$owns" "$exclusive" "$repo" "$ticket"; then
     printf 'lease: %s BLOCKED by active ticket ownership (same rule as partition check) — no lease written\n' "$ticket" >&2
     return 1
   fi
