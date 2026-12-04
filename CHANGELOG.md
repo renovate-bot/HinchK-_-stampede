@@ -39,6 +39,17 @@ pre-1.0: the public surface is not frozen.
   the arbiter reads as a failing suite, and a fault inside the runner exits 125.
 - `tests/test_async_gate.sh` and `tests/test_arbiter.sh` no longer stop on a host with no timeout binary.
 
+### Fixed
+- `scripts/ci-local.sh --gnu-sim` never ran the gate. It started `make check` in a stock `ubuntu:24.04`, which
+  has no `make`, `shellcheck`, `git`, `python3` or `jq`, so every default run ended in the runtime's
+  `exec: "make": executable file not found in $PATH` (CI-PARITY-1, audit D25). The image is now built on
+  first use from what CI's ubuntu leg gives the gate, the pinned shellcheck among it, and reused after that;
+  `CI_GNU_SIM_IMAGE` still names a ready image and is used as it is. A toolchain check runs ahead of
+  `make check` in either image, so one without the tools is refused by name. With the built image,
+  `--strict` judges parity by the pin it carries; the host's shellcheck no longer decides it. A build that
+  fails exits 1 and says the gate did not run: no local run stands in for it. CI builds the image on its Ubuntu
+  leg (`tests/test_ci_local.sh` with its real-runtime section on), so the Dockerfile cannot rot unnoticed.
+
 ## [0.6.1] — 2026-11-08 (public readiness, quad-pane floor, lib guide, and test hermeticity)
 
 ### Added

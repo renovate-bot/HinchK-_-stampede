@@ -109,3 +109,17 @@ jobs:
 
       - name: make check
         run: make check
+
+      # `scripts/ci-local.sh --gnu-sim` builds an image on first use and runs
+      # the gate in it. tests/test_ci_local.sh checks what the script hands a
+      # runtime against a stub, and that is how a default --gnu-sim run shipped
+      # unable to start (audit D25): the stock image had none of the gate's
+      # tools, and no stub could tell. This is that suite with its one
+      # real-runtime section switched on: the image builds here, and the
+      # toolchain check passes inside it. Ubuntu only, where a container
+      # runtime is guaranteed. It downloads (apt, and the pinned shellcheck
+      # release), once per job. After `make check`, which stays authoritative:
+      # a rotting image must not pre-empt the gate's verdict.
+      - name: GNU-sim image builds (tests/test_ci_local.sh, real runtime)
+        if: runner.os == 'Linux'
+        run: STAMPEDE_TEST_GNU_SIM=1 bash tests/test_ci_local.sh
