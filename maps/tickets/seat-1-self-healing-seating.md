@@ -2,10 +2,10 @@
 id: SEAT-1
 title: "Self-healing seating: respawn dead or hung seats instead of aborting the boot"
 type: wayfinder:task
-status: backlog
+status: in_progress
 assignee: arch
 blocked_by: SWEEP-1
-owns: herdr-loop-swarm.sh, lib/lifecycle.sh, tests/test_seat_fallback.sh, tests/test_seat_missing.sh
+owns: herdr-loop-swarm.sh, lib/lifecycle.sh, lib/layout_engine.sh, tests/test_seat_fallback.sh, tests/test_seat_missing.sh
 parent: maps/startup-resilience-and-worktree-hygiene.md
 ---
 
@@ -44,3 +44,41 @@ A seat that dies, hangs, or fails to start no longer aborts the whole boot. The 
 bash tests/test_seat_fallback.sh && bash tests/test_seat_missing.sh
 make check
 ```
+
+## Implementation notes (2026-12-04)
+
+- **`lib/layout_engine.sh` joined `owns`**: crash recovery exposed a pre-existing
+  hole the old abort-at-first-failure flow masked. The layout cleanup closes a
+  fresh tab's idle anchor after seating (T-LAYOUT-4PANE, `herdr-loop-swarm.sh`
+  end-of-tab), so a boot whose agents later die leaves its tabs with **zero live
+  panes** — and the next boot's `tab_by_label` resolved an empty anchor, then
+  split from `""`. `tab_by_label` now recreates a tab that exists but holds no
+  live panes (the empty one stays behind, harmless). Found by B2's rerun.
+- **Hung detection** rides the existing `seat_wait_ready` (brief-ready
+  `pane wait-output`, or `agent wait` for opencode/claude TUIs) under
+  `SEAT_LAUNCH_PENDING_GRACE_MS` (default 30000, env-overridable — tests use
+  300ms). A seat that settles inside the grace is carried forward, not recycled.
+- **Registration evidence**: `agent_registration_state` (present / absent /
+  query-failed) replaces the grep-based `agent_alive`; a failed
+  `herdr agent list` is fatal for operator review, never a respawn.
+- **This-boot teardown** records every non-anchor pane the boot splits or
+  recycles (`SEAT_PANES_THIS_BOOT`) and closes exactly those on the fatal path,
+  snapshotting first through the SNAP-1 seam (`_swarm_snapshot` over a temp
+  ledger). Pre-existing agents stay up and resume on the next boot; intact
+  locked worktrees are reused by `worktree_provision` (verified: the rerun
+  re-provisions through them without salvage).
+- **Health re-asks are implemented but untested**: a probe only goes unhealthy
+  when the binary is missing from `PATH` (`providers_kind_probe` degrades a
+  failing `--version` to "ok, version unknown"), which cannot be made transient
+  inside one boot. The launch-retry half of the protocol is tested (fallback
+  suite scenario 2).
+- **Criterion 5's `wt` variable does not exist** in this loop (it is
+  agent-army's); `seat_cwd`, `wt_branch` and `seat_pane` are initialized at the
+  top of every iteration, and `lib/lifecycle.sh` has no seat-iteration locals.
+- **Anchor registration release**: herdr exposes no verb to release an
+  anchor-bound registration; the anchor path resets in place (`cd` + `clear` via
+  `pane run`) and relies on the re-start. A rejected duplicate registration
+  surfaces through the retry budget and then the operator.
+- **B2's contract changed** (test_seat_missing.sh): "a seat left blocked on its
+  launch prompt stops the next start too" → retries, teardown, and a clean
+  re-seat on the next start — the design's stated intent.
