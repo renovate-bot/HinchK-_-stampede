@@ -46,8 +46,8 @@ make check
 
 ## Resolution
 
-- **Landed on main**: implementation commit `28eb992` on `sweep-1/swarm-scoped-reconciliation` (PR number
-  recorded below once opened).
+- **Landed on main**: PR [#191](https://github.com/HinchK/stampede/pull/191) (implementation commit `28eb992`
+  on `sweep-1/swarm-scoped-reconciliation`).
 - **Verification** (from the `28eb992` record): `tests/test_worktree_sweep.sh` 57/57 (§10–13 new, red-first
   against the previous script); `make test` all 35 suites green — the pre-seating wiring disturbs no suite that
   runs `up`; the wiring grep at `herdr-loop-swarm.sh:271` carries `--apply --force --swarm-only`; lint clean
