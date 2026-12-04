@@ -2,7 +2,7 @@
 id: SALV-1
 title: "One salvage: worktree_salvage core shared by the sweep and teardown (amendment 2 everywhere)"
 type: wayfinder:task
-status: in_progress
+status: resolved
 assignee: arch
 owns: lib/worktree.sh, scripts/worktree-sweep.sh, tests/test_worktree.sh, tests/test_worktree_sweep.sh
 parent: maps/startup-resilience-and-worktree-hygiene.md
@@ -40,3 +40,9 @@ Salvage existed three times with drifted guarantees: the sweep's force path (ful
 bash tests/test_worktree.sh && bash tests/test_worktree_sweep.sh
 make check   # lint at the CI pin via scripts/ci-local.sh --gnu-sim --strict
 ```
+
+## Resolution
+
+- **Landed on main**: PR [#196](https://github.com/HinchK/stampede/pull/196) (merge `e8c982c`, implementation commit `72fb8f8`, 2026-12-04), built in-session on branch `salv-1/one-salvage`; branch and worktree deleted after merge.
+- **Verification receipts**: `test_worktree.sh` 80/0 (section 4 rewritten to the forced-prune contract, section 4b's eleven core cells added); `test_worktree_sweep.sh` unchanged-green as the adapter proof; `make test` 35/35; `scripts/ci-local.sh --gnu-sim --strict` rc=0 (lint at the CI pin).
+- **Behaviour changes of record** stand as written above: forced prune preserves unconditionally, teardown checkpoints carry the complete final state, the manual-mode force path commits the complete state.
