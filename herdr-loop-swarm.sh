@@ -168,6 +168,7 @@ step()  { printf '  %s•%s %s\n' "$BLUE" "$RESET" "$1"; }
 note()  { printf '  %s%s%s\n' "$DIM" "$1" "$RESET"; }
 warn()  { printf '  %s⚠ %s%s\n' "$YELLOW" "$1" "$RESET"; }
 good()  { printf '  %s✓ %s%s\n' "$GREEN" "$1" "$RESET"; }
+bad()   { printf '  %s✖ %s%s\n' "$RED" "$1" "$RESET" >&2; }
 pause() { printf '  %s%s%s ' "$DIM" "${1:-Press Enter to continue}" "$RESET"; read -r _ || true; }
 
 confirm() {

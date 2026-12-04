@@ -56,6 +56,8 @@ elif a[:2] == ['agent', 'get']:
     agent = next((v for v in state['agents'] if v['name'] == a[2]), None)
     if agent is None: sys.exit(1)
     emit({'agent': agent})
+elif a[:2] == ['agent', 'wait'] and os.environ.get('FAKE_HERDR_FAIL_WAIT') == '1':
+    sys.exit(1)
 elif a[:2] == ['agent', 'start']:
     seat_pane = option('--pane')
     seat = {'name': a[2], 'agent': option('--kind'), 'pane_id': seat_pane,
@@ -121,4 +123,15 @@ printf '%s\n' "$$" > "$TARGET/.herdr-swarm/supervisor.pid"
 "$TMP/yeehaw.sh" start --seat-only > "$TMP/third.log" 2>&1 || { tail -40 "$TMP/third.log"; exit 1; }
 watch_calls_after=$(python3 -c 'import json,sys; print(sum(1 for line in open(sys.argv[1]) if "loop-bot-herd.sh" in " ".join(json.loads(line)) and json.loads(line)[:2] == ["pane", "run"]))' "$FAKE_HERDR_LOG")
 [[ "$watch_calls" == "$watch_calls_after" ]] || { echo 'live supervisor was started twice' >&2; exit 1; }
+
+if FAKE_HERDR_FAIL_WAIT=1 "$ROOT/herdr-loop-swarm.sh" up "$TARGET" --mode a > "$TMP/unready.log" 2>&1; then
+  echo 'auto-queue accepted unready critical seats' >&2
+  exit 1
+fi
+grep -q 'Critical seat not ready:' "$TMP/unready.log" || { cat "$TMP/unready.log"; exit 1; }
+grep -q 'auto-queue requires verified critical seats' "$TMP/unready.log" || { cat "$TMP/unready.log"; exit 1; }
+if grep -q 'bad: command not found' "$TMP/unready.log"; then
+  cat "$TMP/unready.log"
+  exit 1
+fi
 printf 'test_frontier_launch: PASS\n'
