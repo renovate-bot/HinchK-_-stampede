@@ -36,13 +36,13 @@ CI over the same window: the macOS leg of every run after 14:52 UTC on 2026-12-0
 1. **`lib/common.sh` defines each of the six names only when the caller does not already have it** (`declare -F NAME || NAME() { … }`). A caller that defines its own after sourcing (`loop-bot-herd.sh:158-161`) still overrides.
 2. **`tests/test_console_helpers.sh`** pins the contract in fresh `/bin/bash` processes: a caller's `bad()` survives a lib that reaches `common.sh` and still counts (the `test_config.sh` shape); survives a direct `source` (the `test_gate_hermetic.sh` shape); every name is kept, not only `bad`; a caller with nothing gets all six, with `bad()` on stderr; colors are the caller's under `set -u`; a later definition wins; `lib/seating.sh`'s `warn()` still resolves to the shared vocabulary.
 3. **Negative control**: the same suite against the `lib/common.sh` on `main` at `4181a88` fails cells 1a, 1b, 2a and 3a — the defect reproduced, and the reason each cell exists.
-4. **The twelve suites re-run with failures counting**, natively on macOS under `/bin/bash` 3.2 and in the GNU-sim gate; and HYG-1's mutation harness (thirteen single-behavior mutants plus a green control) kills every mutant.
+4. **The twelve suites re-run with failures counting**, natively on macOS under `/bin/bash` 3.2 and in the GNU-sim gate — on this change's own tree, and again with HYG-1; and HYG-1's mutation harness (thirteen single-behavior mutants plus a green control) kills every mutant.
 
 ## Evidence as built (2026-12-04)
 
 - `tests/test_console_helpers.sh`: 9 passed, 0 failed. Against the `lib/common.sh` of `main` at `4181a88`: 4 failed (1a, 1b, 2a, 3a), rc 1 — the defect reproduced.
-- This change alone, on top of `main`: lint clean at the CI pin; `test_gate_hermetic` 41/0, `test_config` 58/0, `test_profile` 24/0 under `/bin/bash` 3.2, no `✖` line in any of them.
-- With HYG-1 on the same branch: native macOS `make test` 38/38 (376 s), GNU-sim gate 38/38 with lint at the pin (235 s), no `✖` line in either log — the twelve suites pass for real; nothing had been masked.
+- This change alone, on top of `main` (`0d1e50d`), both gates on that exact tree: native macOS `make test` 37/37 (340 s); GNU-sim gate 37/37 with lint at the pin (224 s); no `✖` line in either log. The twelve suites pass with their counters live — nothing had been masked.
+- With HYG-1 on the same branch, re-gated on the committed HEAD: native macOS `make test` 38/38; GNU-sim gate 38/38 with lint at the pin.
 - HYG-1's mutation harness: control green, 13 of 13 mutants caught, none survived.
 
 ## Verification Step
