@@ -328,7 +328,7 @@ One line each, all receipts verified at HEAD. Carried PR #183 items marked (183)
 | D22 | `attention next` dumps a raw traceback on a gh failure (non-map path lacks the map path's catch) | `lib/attention.py:397`, `:670-672` | FIX-NOW |
 | D23 | `_hl_latest_suite` re-slurps the ever-growing verdict log every 2s poll | `lib/cli/stampede-headless.sh:173-177` | ACCEPT |
 | D24 | Empty seat roster crashes the daemon on the bash 3.2 floor (`"${EXPECTED_SEATS[@]}"` unbound) — verified on 3.2.57 | `loop-bot-herd.sh:125-130` | FIX-NOW |
-| D25 | `ci-local --gnu-sim` default image (`ubuntu:24.04`) lacks shellcheck/jq — every default run is red by construction, indistinguishable from real divergence | `scripts/ci-local.sh:106-108` | CHARTER |
+| D25 | `ci-local --gnu-sim` default image (`ubuntu:24.04`) lacks shellcheck/jq — every default run is red by construction, indistinguishable from real divergence | `scripts/ci-local.sh:106-108` | RESOLVED `2cc32aa` |
 | D26 | The supervisor's `cmd_watch` loop itself never runs in any suite | `loop-bot-herd.sh:1444` | CHARTER |
 | D27 | `stampede version` has no test — a path regression ships silently | `lib/cli/stampede-version.sh` | FIX-NOW |
 | D28 | Hard-coded `sleep 3.5`/`sleep 2` in async-gate §2 while the file already owns the `reap_until` poller; the same harvest+sleep incantation repeats 8× | `tests/test_async_gate.sh:199`, `:202` | FIX-NOW |
@@ -356,8 +356,16 @@ are out of scope.
 | Class | Count | Items |
 |-------|-------|-------|
 | FIX-NOW | 11 numbered + 18 deferred | 1–7, 12, 13, 18, 19; D1–D5, D8, D9, D11–D14, D19, D21, D22, D24, D27, D28, D30 |
-| CHARTER | 9 numbered + 10 deferred | 8–11, 14–17, 20; D6, D7, D10, D16, D17, D18, D20, D25, D26, D29 |
+| CHARTER | 9 numbered + 9 deferred | 8–11, 14–17, 20; D6, D7, D10, D16, D17, D18, D20, D26, D29 |
 | ACCEPT | 0 numbered + 5 deferred | D15, D23, D31, D32, D33 |
+| RESOLVED | 0 numbered + 1 deferred | D25 (`2cc32aa`, 2026-12-04) |
+
+**Resolved since triage:** D25, on 2026-12-04 (`2cc32aa`). It was wider than recorded: the stock image had
+no `make` either, so no default `--gnu-sim` run ever reached the gate — each ended in the runtime's
+`exec: "make": executable file not found in $PATH`. `scripts/ci-local.sh` now builds the image on first
+use, with what CI's ubuntu leg gives the gate and the pinned shellcheck among it, and CI builds it on its
+Ubuntu leg. `scripts/ci-local.sh --gnu-sim --strict`: exit 0, `Lint clean (70 shell files: 33 strict,
+37 warnings-bar)` at v0.11.0, `All suites green (35)`.
 
 Numbered findings 12, 13, 18 and 19 are small and mechanical but carry regression-test
 obligations, so they ride the FIX-NOW batch after 1–7. Nothing is implemented in this
