@@ -85,22 +85,21 @@ owns:
 ---
 body
 EOF
-if owns_parse_ticket "$TF" >/dev/null 2>&1; then
-  bad 9 "YAML block list rejected"
+# ELIG-1: frontmatter parsing lives in lib/tickets.py; partition keeps the
+# candidate contract — malformed owns never dispatches, with the hint named.
+rc=0; BL9=$(partition_check "$TF" "$REPO" 2>&1 >/dev/null) || rc=$?
+if [[ "$rc" == 1 ]] && printf '%s' "$BL9" | grep -q "comma-separated"; then
+  ok 9 "YAML block list rejected with comma-separated hint"
 else
-  err=$(owns_parse_ticket "$TF" 2>&1 >/dev/null || true)
-  if printf '%s' "$err" | grep -q "comma-separated"; then
-    ok 9 "YAML block list rejected with comma-separated hint"
-  else
-    bad 9 "YAML block list rejected with comma-separated hint"
-  fi
+  bad 9 "block-list candidate (rc=$rc, out: $BL9)"
 fi
 TF2="$TEST_DIR/emptyowns.md"
 printf -- '---\nid: E-1\nstatus: in_progress\nowns:\n---\n' > "$TF2"
-owns_parse_ticket "$TF2" >/dev/null 2>&1 && bad 9b "empty owns rejected" || ok 9b "empty owns rejected"
+rc=0; partition_check "$TF2" "$REPO" >/dev/null 2>&1 || rc=$?
+[[ "$rc" == 1 ]] && ok 9b "empty owns rejected" || bad 9b "empty owns rejected (rc=$rc)"
 TF3="$TEST_DIR/noowns.md"
 printf -- '---\nid: N-1\nstatus: in_progress\n---\n' > "$TF3"
-rc=0; owns_parse_ticket "$TF3" >/dev/null 2>&1 || rc=$?
+rc=0; partition_check "$TF3" "$REPO" >/dev/null 2>&1 || rc=$?
 [[ "$rc" == 2 ]] && ok 9c "absent owns returns 2 (fallback path)" || bad 9c "absent owns returns 2 (got $rc)"
 
 # ── case 10: candidate vs live lease → BLOCKED ─────────────────────────────
@@ -118,31 +117,30 @@ fi
 # ticket stays ready: status file untouched
 grep -q 'status: ready' "$CAND" && ok 10b "blocked ticket stays ready" || bad 10b "blocked ticket stays ready"
 
-# ── case 11: resolved tickets vs integration evidence (DOG-11) ─────────────
+# ── case 11: terminal claims follow the arbiter ledger (ADR 0020 §4) ───────
+# ELIG-1: a resolved ticket holds its paths only while its work is queued
+# for the arbiter but not integrated. The ticket-reading rows (absent from
+# ledger, no ledger file, superseded) live in tests/test_tickets.sh; here
+# the partition verdict is exercised end to end.
 RES="$REPO/maps/tickets/t-res.md"
 printf -- '---\nid: T-RES\nstatus: resolved\nowns: docs/adr/\n---\n' > "$RES"
 CAND2="$REPO/maps/tickets/cand2.md"
 printf -- '---\nid: T-C2\nstatus: ready\nowns: docs/adr/0009.md\n---\n' > "$CAND2"
 # ensure no lease interference for this case
 printf '{"version":1,"leases":[]}' > "$STATE/leases.json"
-# evidence PRESENT but silent about T-RES → contrary evidence → still active
-printf '{"ts":1,"ticket":"T-OTHER","seat":"x","sha":"abc","status":"integrated"}\n' > "$STATE/integration.jsonl"
-partition_check "$CAND2" "$REPO" >/dev/null 2>&1 && bad 11 "resolved-not-integrated blocks overlapping candidate" \
-  || ok 11 "resolved, absent from present evidence, still holds (candidate blocked)"
-# evidence file itself absent (fresh clone / wiped state) → missing evidence
-# is not activity → dispatchable, with exactly one warning line
-rm -f "$STATE/integration.jsonl"
-rc=0; WARN11=$(partition_check "$CAND2" "$REPO" 2>&1 >/dev/null) || rc=$?
-warn_n=$(printf '%s' "$WARN11" | grep -c 'integration evidence absent' || true)
-if [[ "$rc" == 0 && "$warn_n" == 1 ]]; then
-  ok 11a "no evidence file: resolved ticket inactive, exactly one warning"
-else
-  bad 11a "no evidence file: rc=$rc warnings=$warn_n (want rc=0, 1)"
-fi
+# ledger: T-RES queued (green, not yet merged) → the paths stay held
+printf '{"ts":1,"ticket":"T-RES","seat":"x","sha":"abc","status":"queued"}\n' > "$STATE/integration.jsonl"
+partition_check "$CAND2" "$REPO" >/dev/null 2>&1 && bad 11 "resolved-with-queued-work blocks overlapping candidate" \
+  || ok 11 "resolved + ledger queued holds (candidate blocked)"
 # once integrated → inactive → dispatchable
 printf '{"ts":1,"ticket":"T-RES","seat":"x","sha":"abc","status":"integrated"}\n' > "$STATE/integration.jsonl"
 partition_check "$CAND2" "$REPO" >/dev/null 2>&1 && ok 11b "integrated ticket releases the block" \
   || bad 11b "integrated ticket releases the block"
+# ledger gone entirely: no terminal claims from a missing ledger
+rm -f "$STATE/integration.jsonl"
+rc=0; partition_check "$CAND2" "$REPO" >/dev/null 2>&1 || rc=$?
+[[ "$rc" == 0 ]] && ok 11a "no ledger file: resolved ticket holds no claim" \
+  || bad 11a "no ledger file: rc=$rc (want 0)"
 
 # ── case 11c: superseded tickets hold no ownership claim (PART-1) ───────────
 # A superseded ticket was never executed and never will be — it must not
@@ -262,10 +260,10 @@ printf -- '---\nid: T-C16B\nstatus: ready\n---\n' > "$CAND16B"
 rm -rf "$STATE"
 rc=0; WARN16=$(partition_check "$CAND16" "$REPO" 2>&1 >/dev/null) || rc=$?
 warn_n=$(printf '%s' "$WARN16" | grep -c 'integration evidence absent' || true)
-if [[ "$rc" == 0 && "$warn_n" == 1 ]]; then
-  ok 16a "fresh clone: disjoint-owns candidate dispatches, exactly one warning"
+if [[ "$rc" == 0 && "$warn_n" == 0 ]]; then
+  ok 16a "fresh clone: resolved tickets hold no claims without a ledger"
 else
-  bad 16a "fresh clone disjoint candidate (rc=$rc warnings=$warn_n, want rc=0, 1)"
+  bad 16a "fresh clone disjoint candidate (rc=$rc warnings=$warn_n, want rc=0, 0)"
 fi
 rc=0; partition_check "$CAND16B" "$REPO" >/dev/null 2>&1 || rc=$?
 [[ "$rc" == 2 ]] && ok 16b "fresh clone: no-owns candidate exclusive (rc=2), not buried by phantom leases" \

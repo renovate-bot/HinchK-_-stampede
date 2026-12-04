@@ -150,17 +150,16 @@ EOF
     jq -cn --argjson r "$rec" '{version: 2, seats: [$r]}' > "$ledger"
   fi
 
-  # Deterministic queue: maps/tickets with status backlog|queued, filename
-  # order (glob sort) — no interactive judgment involved.
-  local tickets=() f st
+  # Ticket selection is lib/tickets.py's answer (ELIG-1, ADR 0020): the
+  # picker asks eligible — mode headless, the worker seat's key — instead of
+  # reading frontmatter itself. Deterministic order stays (glob sort); an
+  # ineligible ticket is parked with the module's one-line reason.
+  local tickets=() f
   for f in "$dir"/maps/tickets/*.md; do
     [[ -f "$f" ]] || continue
-    st=$(sed -nE 's/^status:[[:space:]]*//p' "$f" | head -n1 | tr -d '[:space:]')
-    if [[ "$st" == "backlog" || "$st" == "queued" ]]; then
-      tickets+=("$f")
-    fi
+    tickets+=("$f")
   done
-  printf 'headless: %s — %d dispatchable ticket(s), cap %d, budget %ss, worker %s (%s)\n' \
+  printf 'headless: %s — %d candidate ticket(s), cap %d, budget %ss, worker %s (%s)\n' \
     "$dir" "${#tickets[@]}" "$max_tickets" "$batch_timeout" "$seat_name" "$seat_kind"
   if (( ${#tickets[@]} == 0 )); then
     printf 'headless: queue empty — nothing to do\n'
@@ -198,17 +197,23 @@ EOF
       timed_out=1
       break
     fi
-    tid=$(sed -nE 's/^id:[[:space:]]*//p' "$f" | head -n1 | tr -d '[:space:]')
+    # One eligibility authority (ELIG-1): status/intake, assignee and open
+    # blockers are the module's verdict for this mode and seat. The id is
+    # the frontmatter id:, never the filename.
+    tid=$("$PYTHON_BIN" "$root/lib/tickets.py" record "$f" --repo "$dir" 2>/dev/null \
+      | jq -r '.id // empty')
     tid="${tid:-$(basename "$f" .md)}"
+    local why=""
+    if ! why=$("$PYTHON_BIN" "$root/lib/tickets.py" eligible "$f" --mode headless \
+                 --seat "$seat_key" --repo "$dir" 2>/dev/null); then
+      printf 'headless: #%s parked — %s\n' "$tid" "${why:-ineligible}"
+      continue
+    fi
     # Partition/lease gate (same primitives the interactive dispatch uses):
     # an owns-overlap or a held lease parks the ticket, it never forces in.
     # partition_check: 0 = clear, 2 = exclusive-clear (no owns — runs
     # alone), 1 = blocked. Only 1 parks.
-    local prc=0 blockers
-    if blockers=$(ticket_blockers_open "$f" "$dir"); then
-      printf 'headless: #%s parked — blocked by unresolved %s\n' "$tid" "$(tr '\n' ' ' <<<"$blockers")"
-      continue
-    fi
+    local prc=0
     partition_check "$f" "$dir" >/dev/null 2>&1 || prc=$?
     if (( prc == 1 )); then
       printf 'headless: #%s parked — partition overlap\n' "$tid"
