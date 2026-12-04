@@ -61,3 +61,8 @@ make check
   pids anyway).
 - **Manual sweeps unchanged**: without `--swarm-only` the ledger is still trusted and the legacy
   `checkpoint/` salvage path is intact (suite §4d).
+- **CI caught what the dev host masked**: seat rows were first tab-separated, and tab is IFS
+  whitespace — `read` collapsed the consecutive tabs of an empty pane field, sliding the pid into the
+  pane column. On a herdr-equipped host the bogus pane probe still ruled the seat dead; on CI (no
+  herdr) liveness turned unknown and the seat was kept. Rows are pipe-separated now, and the suite
+  was re-verified with herdr hidden from PATH (57/57).
