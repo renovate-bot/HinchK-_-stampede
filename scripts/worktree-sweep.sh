@@ -35,6 +35,12 @@
 
 set -euo pipefail
 
+# SALV-1: the no-work-loss core lives in lib/worktree.sh and is shared with
+# teardown (worktree_prune). This script is its CLI/classification adapter.
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck disable=SC1091  # sibling library, dispatcher-guarded
+source "${SCRIPT_DIR}/../lib/worktree.sh"
+
 usage() {
   cat <<EOF
 Usage: scripts/worktree-sweep.sh [dir] [OPTIONS]
@@ -510,9 +516,9 @@ for ((j = 0; j < ${#REMOVE_PATHS[@]}; j++)); do
   fi
 done
 
-# 3. Dead-seat salvage (amendment 2): the complete final state survives.
-#    Clean-but-unmerged dead seats are auto-committed here too, so their
-#    branch rename carries every commit; the worktree itself is clean already.
+# 3. Dead-seat salvage (SALV-1): the shared no-work-loss core commits the
+#    complete final state, copies untracked files and writes the audit note;
+#    this adapter's policy is the branch rename into the salvage namespace.
 for ((j = 0; j < ${#REMOVE_ABANDON_PATHS[@]}; j++)); do
   wt_ab="${REMOVE_ABANDON_PATHS[j]}"
   br_ab="${REMOVE_ABANDON_BRANCHES[j]}"
@@ -520,7 +526,8 @@ for ((j = 0; j < ${#REMOVE_ABANDON_PATHS[@]}; j++)); do
   ts=$(date +%s)
   salvage_branch="salvage/${SLUG}/${name_ab}-${ts}"
   git -C "$TARGET" worktree unlock "$wt_ab" >/dev/null 2>&1 || true
-  if git -C "$wt_ab" branch -m "$salvage_branch" 2>/dev/null \
+  if worktree_salvage "$wt_ab" "$name_ab" "dead seat abandon" "$TARGET" >/dev/null 2>&1 \
+     && git -C "$wt_ab" branch -m "$salvage_branch" 2>/dev/null \
      && git -C "$TARGET" worktree remove "$wt_ab" 2>/dev/null; then
     printf '  ✓ archived dead seat %s: branch %s -> %s\n' "$name_ab" "$br_ab" "$salvage_branch"
   else
@@ -528,74 +535,43 @@ for ((j = 0; j < ${#REMOVE_ABANDON_PATHS[@]}; j++)); do
   fi
 done
 
-# 4. Handle force removals if any
+# 4. Force removals (SALV-1): the shared core preserves everything; this
+#    adapter's policy is the branch rename under --swarm-only, or the
+#    checkpoint marker for a manual sweep.
 for ((j = 0; j < ${#REMOVE_FORCE_PATHS[@]}; j++)); do
   wt_to_force="${REMOVE_FORCE_PATHS[j]}"
   br_force="${REMOVE_FORCE_BRANCHES[j]}"
   name=$(basename "$wt_to_force")
   ts=$(date +%s)
   salvage_branch=""
-  salvage_dir="${TARGET}/.herdr-swarm/salvage/${name}-${ts}"
 
   # Every save step must succeed before anything is removed; any failure
-  # keeps the worktree and says so.
-  if [[ -n "$(git -C "$wt_to_force" ls-files --others --ignored --exclude-standard 2>/dev/null | head -n1)" ]]; then
-    printf '  ✗ kept %s: git-ignored files present (not salvaged)\n' "$wt_to_force" >&2
+  # keeps the worktree and says so (the core is fail-closed).
+  if ! salvage_out=$(worktree_salvage "$wt_to_force" "$name" "force sweep" "$TARGET"); then
     continue
   fi
-  salvage_ok=1
-  untracked_files=$(git -C "$wt_to_force" ls-files --others --exclude-standard 2>/dev/null || true)
-  if [[ -n "$untracked_files" ]]; then
-    while IFS= read -r uf; do
-      [[ -n "$uf" ]] || continue
-      mkdir -p "${salvage_dir}/$(dirname "$uf")" \
-        && cp -R "${wt_to_force}/${uf}" "${salvage_dir}/${uf}" || salvage_ok=0
-    done <<<"$untracked_files"
-  fi
-  if (( salvage_ok == 0 )); then
-    printf '  ✗ kept %s: salvage copy failed (see %s)\n' "$wt_to_force" "$salvage_dir" >&2
-    continue
-  fi
-  [[ -z "$untracked_files" ]] || printf '  ✓ salvaged untracked files from %s to %s\n' "$name" "$salvage_dir"
+  salvage_sha=$(sed -n 2p <<<"$salvage_out")
 
   if (( SWARM_ONLY )); then
-    # Amendment 2: auto-commit the complete final state (add -A covers
-    # tracked modifications and untracked files alike), then move the stale
-    # branch into the salvage namespace. The salvage branch IS the final
-    # state; the cp -R copy above is the human-browsable duplicate.
+    # Amendment 2 policy: the salvage branch IS the final state.
     salvage_branch="salvage/${SLUG}/${name}-${ts}"
-    if git -C "$wt_to_force" add -A \
-       && { git -C "$wt_to_force" diff --cached --quiet HEAD 2>/dev/null \
-            || git -C "$wt_to_force" commit -q -m "worktree-sweep: salvage of ${br_force} at ${ts}"; } \
-       && git -C "$wt_to_force" branch -m "$salvage_branch" \
+    if git -C "$wt_to_force" branch -m "$salvage_branch" 2>/dev/null \
        && git -C "$TARGET" show-ref --verify --quiet "refs/heads/${salvage_branch}"; then
-      printf '  ✓ auto-committed and renamed %s -> %s\n' "$br_force" "$salvage_branch"
+      printf '  ✓ salvaged and renamed %s -> %s\n' "$br_force" "$salvage_branch"
     else
-      printf '  ✗ kept %s: salvage commit/rename failed\n' "$wt_to_force" >&2
+      printf '  ✗ kept %s: salvage rename failed\n' "$wt_to_force" >&2
       continue
     fi
-  elif ! git -C "$wt_to_force" diff --quiet HEAD 2>/dev/null || ! git -C "$wt_to_force" diff --cached --quiet HEAD 2>/dev/null; then
+  elif [[ -n "$salvage_sha" ]]; then
+    # Manual sweep policy: keep the branch name, mark the checkpoint.
     cp_branch="checkpoint/${br_force}-${ts}"
-    if git -C "$wt_to_force" add -u \
-       && git -C "$wt_to_force" commit -q -m "worktree-sweep: force checkpoint at ${ts}" \
-       && git -C "$wt_to_force" branch -f "$cp_branch" HEAD \
-       && git -C "$wt_to_force" diff --quiet HEAD && git -C "$wt_to_force" diff --cached --quiet HEAD; then
-      printf '  ✓ checkpointed tracked changes to %s\n' "$cp_branch"
+    if git -C "$wt_to_force" branch -f "$cp_branch" "$salvage_sha" 2>/dev/null; then
+      printf '  ✓ checkpointed salvaged state to %s\n' "$cp_branch"
     else
-      printf '  ✗ kept %s: checkpoint commit failed\n' "$wt_to_force" >&2
+      printf '  ✗ kept %s: checkpoint marker failed\n' "$wt_to_force" >&2
       continue
     fi
   fi
-
-  # Audit note: seat, branch, timestamp — findable long after the tree is gone.
-  mkdir -p "$salvage_dir"
-  {
-    printf 'seat: %s\n' "$name"
-    printf 'branch: %s\n' "$br_force"
-    printf 'salvage branch: %s\n' "${salvage_branch:-none}"
-    printf 'timestamp: %s\n' "$ts"
-    printf 'worktree: %s\n' "$wt_to_force"
-  } > "${salvage_dir}/AUDIT.txt"
 
   git -C "$TARGET" worktree unlock "$wt_to_force" 2>/dev/null || true
   if git -C "$TARGET" worktree remove --force "$wt_to_force" 2>/dev/null; then

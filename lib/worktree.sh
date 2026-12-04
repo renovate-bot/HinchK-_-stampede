@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# lib/worktree.sh — Worktree Lifecycle Library (provision / prune / reconcile)
-# Prototype for Ticket: P2-1 · Implements ADR 0006 (Git Worktree Worker Isolation)
-# and the PM Phase 2 advisory rules H3 (branch namespacing), H8 (checkpoint via
-# `git add -u`, never `-A`), and lock-as-live-seat-marker.
+# lib/worktree.sh — Worktree Lifecycle Library (provision / salvage / prune /
+# reconcile). Implements ADR 0006 (Git Worktree Worker Isolation), ADR 0010
+# (teardown lifecycle and salvage) and the PM Phase 2 advisory rules H3
+# (branch namespacing) and lock-as-live-seat-marker. H8 (checkpoint via
+# `git add -u`, never `-A`) is SUPERSEDED FOR SALVAGE by spec §6 amendment 2
+# (SALV-1): the salvage commit is the complete final state, tracked and
+# untracked alike — the old add -u checkpoint could leave work behind.
 #
 # Layout (ADR 0006 §A/§C):
 #   worktree:  ${TARGET_DIR}/.herdr-swarm/worktrees/<seat>
@@ -11,8 +14,8 @@
 #
 # Safety rules:
 #   - The ROOT checkout is never removed or checked out to a swarm branch.
-#   - Prune checkpoints dirty tracked changes (add -u) onto the seat branch and
-#     marks them with a `swarm/<slug>/<seat>-checkpoint-<ts>` ref before removal.
+#   - Removal is preceded by worktree_salvage — the one no-work-loss core
+#     shared with the startup sweep; a failed salvage keeps the worktree.
 #   - Branches survive worktree removal; work is recoverable (ADR 0006 §D).
 
 set -euo pipefail
@@ -184,14 +187,88 @@ worktree_is_dirty() {
     || ! git -C "$wt_path" diff --cached --quiet --ignore-submodules HEAD 2>/dev/null
 }
 
+# worktree_salvage WT_PATH SEAT [REASON] [TARGET_DIR]
+#   SALV-1: the one no-work-loss core (spec §6 amendment 2), shared by the
+#   startup sweep and teardown. Before a worktree is removed:
+#     1. refuses when git-ignored files are present (covered by neither the
+#        commit nor the copy — removing them silently would be data loss);
+#     2. copies untracked files to .herdr-swarm/salvage/<seat>-<ts>/ — the
+#        human-browsable duplicate; the branch is the primary record;
+#     3. auto-commits the complete final state onto the current branch
+#        (add -A: tracked modifications and untracked alike);
+#     4. writes an AUDIT.txt (seat, branch, sha, reason, timestamp).
+#   Fail-closed: rc 1 keeps the worktree for the operator. Prints two lines:
+#   <salvage_dir> and <the salvage commit sha, empty when the tree was clean>.
+#   Branch RENAMING is caller policy: the startup sweep renames into the
+#   salvage/ namespace; teardown retains the branch name (ADR 0010).
+worktree_salvage() {
+  local wt_path="$1" seat="$2" reason="${3:-}" target_dir="${4:-$PWD}"
+  local ts salvage_dir untracked f sha=""
+
+  if [[ ! -d "$wt_path" ]]; then
+    printf 'worktree: salvage: no worktree at %s\n' "$wt_path" >&2
+    return 1
+  fi
+  if [[ "$(cd "$wt_path" && pwd -P)" == "$(cd "$target_dir" && pwd -P)" ]]; then
+    printf 'worktree: salvage: REFUSING the root checkout\n' >&2
+    return 1
+  fi
+  if [[ -n "$(git -C "$wt_path" ls-files --others --ignored --exclude-standard 2>/dev/null | head -n1)" ]]; then
+    printf 'worktree: salvage: %s holds git-ignored files (covered by neither commit nor copy) — kept for the operator\n' "$wt_path" >&2
+    return 1
+  fi
+
+  ts=$(date +%s)
+  salvage_dir="${target_dir}/.herdr-swarm/salvage/${seat}-${ts}"
+
+  untracked=$(git -C "$wt_path" ls-files --others --exclude-standard 2>/dev/null || true)
+  if [[ -n "$untracked" ]]; then
+    while IFS= read -r f; do
+      [[ -n "$f" ]] || continue
+      mkdir -p "${salvage_dir}/$(dirname "$f")" \
+        && cp -R "${wt_path}/${f}" "${salvage_dir}/${f}" || return 1
+    done <<<"$untracked"
+    printf 'worktree: salvaged untracked files from %s -> %s\n' "$seat" "$salvage_dir" >&2
+  fi
+
+  if ! git -C "$wt_path" add -A >/dev/null 2>&1; then
+    printf 'worktree: salvage: add -A failed for %s — kept\n' "$wt_path" >&2
+    return 1
+  fi
+  if ! git -C "$wt_path" diff --cached --quiet HEAD 2>/dev/null; then
+    if ! git -C "$wt_path" commit -q -m "salvage: ${seat}${reason:+ (${reason})} at ${ts}" >/dev/null 2>&1; then
+      printf 'worktree: salvage: commit failed for %s — kept\n' "$wt_path" >&2
+      return 1
+    fi
+    sha=$(git -C "$wt_path" rev-parse HEAD)
+  fi
+
+  mkdir -p "$salvage_dir"
+  {
+    printf 'seat: %s\n' "$seat"
+    printf 'branch: %s\n' "$(git -C "$wt_path" rev-parse --abbrev-ref HEAD 2>/dev/null || printf 'unknown')"
+    printf 'salvage commit: %s\n' "${sha:-none (tree was clean)}"
+    printf 'reason: %s\n' "${reason:-unspecified}"
+    printf 'timestamp: %s\n' "$ts"
+    printf 'worktree: %s\n' "$wt_path"
+  } > "${salvage_dir}/AUDIT.txt"
+
+  printf '%s\n%s\n' "$salvage_dir" "$sha"
+}
+
 # worktree_prune SEAT SLUG [FORCE=0] [TARGET_DIR]
-#   Unlocks, checkpoints dirty tracked work (H8: add -u, never -A), salvages
-#   untracked files (P2-H H2: `remove --force` would destroy them), then
-#   removes the worktree. The seat branch (and checkpoint ref, if any) always
-#   survives.
+#   Unlocks, runs the shared salvage core, marks the checkpoint ref, then
+#   removes the worktree. The seat branch (and checkpoint ref, when the tree
+#   was dirty) always survives. The FORCE parameter is accepted for CLI
+#   compatibility but no longer weakens preservation (SALV-1, amendment 2):
+#   the salvage core runs unconditionally — forced prune preserves dirty
+#   work exactly like a plain prune; only the operator's explicit
+#   `git worktree remove` bypasses the guarantee now.
 worktree_prune() {
   local seat="$1"
   local slug="$2"
+  # shellcheck disable=SC2034  # kept for CLI compatibility: force no longer
+  # weakens preservation (SALV-1) — see the contract comment above.
   local force="${3:-0}"
   local target_dir="${4:-$PWD}"
   local branch="swarm/${slug}/${seat}"
@@ -211,37 +288,21 @@ worktree_prune() {
   # 1. Unlock (remove refuses locked worktrees)
   git -C "$target_dir" worktree unlock "$wt_path" >/dev/null 2>&1 || true
 
-  # 2. Checkpoint dirty tracked work unless forced
-  if (( ! force )) && worktree_is_dirty "$wt_path"; then
-    local cp_branch
-    cp_branch="${branch}-checkpoint-$(date +%s)"
-    # H8: stage tracked modifications only; never `git add -A`
-    git -C "$wt_path" add -u >/dev/null
-    if git -C "$wt_path" diff --cached --quiet HEAD 2>/dev/null; then
-      printf 'worktree: %s dirty but nothing stageable via add -u (untracked only)\n' "$seat" >&2
-    else
-      git -C "$wt_path" commit -q -m "herd: checkpoint at down (${seat})" >/dev/null
-    fi
-    # Marker ref so the checkpoint is discoverable long after the tree is gone
-    git -C "$wt_path" branch -f "$cp_branch" HEAD >/dev/null 2>&1 || true
-    printf 'worktree: checkpointed %s dirty state -> %s\n' "$seat" "$cp_branch" >&2
+  # 2. SALV-1: the one no-work-loss core — auto-commit of the complete final
+  #    state plus the untracked copy and audit note. A failure keeps the
+  #    worktree for the operator.
+  local salvage_out="" salvage_sha=""
+  if ! salvage_out=$(worktree_salvage "$wt_path" "$seat" "prune at down" "$target_dir"); then
+    printf 'worktree: prune kept %s — salvage did not complete\n' "$seat" >&2
+    return 1
   fi
+  salvage_sha=$(sed -n 2p <<<"$salvage_out")
 
-  # 3. Salvage untracked files (always, forced or not): `worktree remove
-  #    --force` deletes them outright — copy them out so worker output,
-  #    scratch scripts, and reports are never lost.
-  local untracked
-  untracked=$(git -C "$wt_path" ls-files --others --exclude-standard 2>/dev/null || true)
-  if [[ -n "$untracked" ]]; then
-    local salvage_dir
-    salvage_dir="${target_dir}/.herdr-swarm/salvage/${seat}-$(date +%s)"
-    local f
-    while IFS= read -r f; do
-      [[ -n "$f" ]] || continue
-      mkdir -p "${salvage_dir}/$(dirname "$f")"
-      cp -R "${wt_path}/${f}" "${salvage_dir}/${f}"
-    done <<<"$untracked"
-    printf 'worktree: salvaged untracked files from %s -> %s\n' "$seat" "$salvage_dir" >&2
+  # 3. Checkpoint marker (ADR 0010 discoverability): point
+  #    <branch>-checkpoint-<ts> at the salvage commit when one was made.
+  if [[ -n "$salvage_sha" ]]; then
+    git -C "$target_dir" branch -f "${branch}-checkpoint-$(date +%s)" "$salvage_sha" >/dev/null 2>&1 || true
+    printf 'worktree: checkpointed %s dirty state -> %s\n' "$seat" "${branch}-checkpoint (at ${salvage_sha:0:12})" >&2
   fi
 
   # 4. Remove (branch survives; ADR 0006 §D)

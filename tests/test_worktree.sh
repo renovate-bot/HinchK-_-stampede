@@ -78,14 +78,55 @@ CP_BRANCH=$(git -C "$REPO" for-each-ref --format="%(refname:short)" \
 check "checkpoint preserves the tracked edit" \
   'git -C "$REPO" show "$CP_BRANCH:.gitignore" | grep -q "# operator edit"'
 
-# ── 4. prune forced dirty (no checkpoint expected) ─────────────────────────
+# ── 4. prune forced dirty (SALV-1: preservation is unconditional) ──────────
+# Amendment 2 closed the last silent data-loss path: FORCE no longer skips
+# the salvage core, so a forced prune preserves dirty work exactly like a
+# plain prune — checkpoint marker included.
 OUT=$(worktree_provision forced-probe myproj HEAD "$REPO" 2>/dev/null)
 WT3=$(sed -n 1p <<<"$OUT")
 printf 'discard me\n' >> "$WT3/.gitignore"
 worktree_prune forced-probe myproj 1 "$REPO" 2>/dev/null
 check "forced dirty prune removes the worktree" '[[ ! -d "$WT3" ]]'
-check "forced prune creates NO checkpoint branch" \
-  '! git -C "$REPO" for-each-ref -- "refs/heads/swarm/myproj/forced-probe-checkpoint-*" | grep -q .'
+check "forced prune preserves the dirty state (checkpoint branch)" \
+  'git -C "$REPO" for-each-ref -- "refs/heads/swarm/myproj/forced-probe-checkpoint-*" | grep -q .'
+CP3=$(git -C "$REPO" for-each-ref --format="%(refname:short)" \
+  -- "refs/heads/swarm/myproj/forced-probe-checkpoint-*" | head -n1)
+check "the forced checkpoint carries the edit" \
+  'git -C "$REPO" show "$CP3:.gitignore" | grep -q "discard me"'
+
+# ── 4b. worktree_salvage core (SALV-1): one guarantee, two adapters ────────
+OUT=$(worktree_provision salv-probe myproj HEAD "$REPO" 2>/dev/null)
+WT4=$(sed -n 1p <<<"$OUT")
+printf 'tracked edit\n' >> "$WT4/.gitignore"
+printf 'scratch report\n' > "$WT4/untracked-note.txt"
+SALV_OUT=$(worktree_salvage "$WT4" salv-probe "core test" "$REPO" 2>/dev/null)
+SALV_DIR=$(sed -n 1p <<<"$SALV_OUT")
+SALV_SHA=$(sed -n 2p <<<"$SALV_OUT")
+check "core returns a salvage commit sha for a dirty tree" '[[ -n "$SALV_SHA" ]]'
+check "the salvage commit carries the tracked edit" \
+  'git -C "$REPO" show "${SALV_SHA}:.gitignore" | grep -q "tracked edit"'
+check "the salvage commit carries the untracked file too (add -A)" \
+  'git -C "$REPO" show "${SALV_SHA}:untracked-note.txt" | grep -q "scratch report"'
+check "the untracked duplicate was copied out" '[[ -f "$SALV_DIR/untracked-note.txt" ]]'
+check "the audit note records seat and sha" \
+  'grep -q "seat: salv-probe" "$SALV_DIR/AUDIT.txt" && grep -q "$SALV_SHA" "$SALV_DIR/AUDIT.txt"'
+worktree_prune salv-probe myproj 0 "$REPO" >/dev/null 2>&1
+check "prune after a core salvage removes the tree" '[[ ! -d "$WT4" ]]'
+# clean tree: no commit, empty sha
+OUT=$(worktree_provision salv-clean myproj HEAD "$REPO" 2>/dev/null)
+WT5=$(sed -n 1p <<<"$OUT")
+SALV_OUT2=$(worktree_salvage "$WT5" salv-clean "" "$REPO" 2>/dev/null)
+check "clean tree salvages with no commit (empty sha)" \
+  '[[ -z "$(sed -n 2p <<<"$SALV_OUT2")" ]]'
+worktree_prune salv-clean myproj 0 "$REPO" >/dev/null 2>&1
+# git-ignored files: fail-closed refusal, worktree kept
+OUT=$(worktree_provision salv-ign myproj HEAD "$REPO" 2>/dev/null)
+WT6=$(sed -n 1p <<<"$OUT")
+printf 'ignored.log\n' >> "$WT6/.gitignore"
+printf 'junk\n' > "$WT6/ignored.log"
+worktree_salvage "$WT6" salv-ign "" "$REPO" >/dev/null 2>&1 && IGN_RC=0 || IGN_RC=1
+check "git-ignored files refuse salvage (fail-closed)" '(( IGN_RC == 1 ))'
+check "the refused worktree is kept" '[[ -d "$WT6" ]]'
 
 # ── 5. parallel provisioning smoke (P3-FLAKE-1: N=12 under the advisory lock)
 pids=()
